@@ -485,3 +485,14 @@ class TestPreferencesValidation:
         errors = validate_preferences(prefs)
         assert len(errors) == 1
         assert "'cache_ttl_today'" in errors[0]
+
+
+def test_renamed_backfill_setting_is_carried_over(monkeypatch, tmp_path):
+    import json
+    import preferences
+    path = tmp_path / "preferences.json"
+    path.write_text(json.dumps({"gusto_weekend_backfill": True}))
+    monkeypatch.setattr(preferences, "PREFERENCES_FILE", path)
+    prefs = preferences.load_preferences()
+    assert prefs["gusto_backfill_unworked_days"] is True
+    assert "gusto_weekend_backfill" not in prefs

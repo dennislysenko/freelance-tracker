@@ -45,9 +45,7 @@ DEFAULT_PREFERENCES = {
     "gusto_project": "",  # Toggl project whose hours go to Gusto
     "gusto_company_slug": "",  # Gusto company in app.gusto.com/<slug>; set by "Log in to Gusto"
     "gusto_sync_start_date": "",  # Optional YYYY-MM-DD: earliest day ever pushed (backfill floor)
-    "gusto_weekend_backfill": False,  # Put closed-month work (after the last bill) on the open month's unworked days, earliest first (the key predates weekdays being allowed)
-    "gusto_backfill_day_hours": 8,  # Hours a backfilled day gets
-    "gusto_backfill_max_day_hours": 12,  # Ceiling per day once unworked days run out and days are combined
+    "gusto_backfill_unworked_days": False,  # Put closed-month work (after the last bill) on the open month's unworked days, earliest first
     "gusto_keep_entries_whole": False,  # Never cut an entry at the cap or across backfill days; hold it whole instead
     "assume_all_billable": False,  # Count every Toggl entry as billable, ignoring its billable flag (auto-on for plans without billable rates)
     "upwork_reminders_enabled": True,  # Notify Fri 4 PM / Sun 6 PM while Upwork time is waiting
@@ -61,6 +59,9 @@ def load_preferences():
         try:
             with open(PREFERENCES_FILE, 'r') as f:
                 prefs = json.load(f)
+                # Renamed setting: carry a saved value over to the new name.
+                if 'gusto_weekend_backfill' in prefs:
+                    prefs.setdefault('gusto_backfill_unworked_days', bool(prefs.pop('gusto_weekend_backfill')))
                 # Merge with defaults (in case new keys were added)
                 merged = {**DEFAULT_PREFERENCES, **prefs}
                 merged['dashboard_sections'] = {
@@ -200,16 +201,8 @@ def validate_preferences(prefs):
         errors.append("'assume_all_billable': must be true or false")
     if 'gusto_keep_entries_whole' in prefs and not isinstance(prefs['gusto_keep_entries_whole'], bool):
         errors.append("'gusto_keep_entries_whole': must be true or false")
-    if 'gusto_weekend_backfill' in prefs and not isinstance(prefs['gusto_weekend_backfill'], bool):
-        errors.append("'gusto_weekend_backfill': must be true or false")
-    if 'gusto_backfill_day_hours' in prefs:
-        value = prefs['gusto_backfill_day_hours']
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 24:
-            errors.append("'gusto_backfill_day_hours': must be between 1 and 24")
-    if 'gusto_backfill_max_day_hours' in prefs:
-        value = prefs['gusto_backfill_max_day_hours']
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 15:
-            errors.append("'gusto_backfill_max_day_hours': must be between 1 and 15")
+    if 'gusto_backfill_unworked_days' in prefs and not isinstance(prefs['gusto_backfill_unworked_days'], bool):
+        errors.append("'gusto_backfill_unworked_days': must be true or false")
     if 'upwork_reminders_enabled' in prefs and not isinstance(prefs['upwork_reminders_enabled'], bool):
         errors.append("'upwork_reminders_enabled': must be true or false")
     if 'upwork_browser' in prefs and not isinstance(prefs['upwork_browser'], str):

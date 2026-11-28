@@ -58,8 +58,7 @@ DEFAULT_NOTE = "Logged from Toggl"
 OVERFLOW_NOTE = re.compile(r"^\s*FOR\s+(\d{1,2})/(\d{1,2})\s*:\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 OVERFLOW_MAX_DAYS = 92  # how long after the work date such a shift may be
 BACKFILL_START_HOUR = 9  # backfill shifts start at 09:00 local
-DEFAULT_BACKFILL_DAY_HOURS = 8.0
-DEFAULT_BACKFILL_MAX_DAY_HOURS = 12.0  # ceiling once unworked days run out and days are combined
+BACKFILL_MAX_DAY_MINUTES = 24 * 60 - 1  # a combined backfill shift must still fit inside one day
 ENTRY_TOLERANCE = timedelta(minutes=1)  # Gusto works in whole minutes
 
 
@@ -993,84 +992,80 @@ def backfill_days(first, last, busy):
     return days
 
 
-def _minutes(hours, default):
-    try:
-        return max(1, int(round(float(hours) * 60)))
-    except (TypeError, ValueError):
-        return int(default * 60)
-
-
-def place_backfill(plan, days, day_hours=DEFAULT_BACKFILL_DAY_HOURS, whole=False, max_day_hours=None):
+def place_backfill(plan, days, max_day_minutes=BACKFILL_MAX_DAY_MINUTES):
     """Lay backfill items onto unworked `days`: (placed plan, waiting, day shifts).
 
-    Oldest work first, earliest day first, each day filled up to `day_hours`.
-    When the unworked days run out at that rate, days are combined: the same
-    days take more, up to `max_day_hours`. What still does not fit waits,
-    with every backfill item after it, for the next run. Other items pass
-    through untouched.
+    One work day goes to one unworked day: the oldest work day takes the
+    earliest unworked day, and so on, each with all of its entries, whatever
+    they add up to. Only when there are more work days than unworked days are
+    days doubled up, breadth first: the remaining work days go round the
+    unworked days again in order, one each (a second on every day before any
+    day gets a third), skipping a day that would pass `max_day_minutes`, a
+    full day. What fits nowhere waits, with every work day after it, for the
+    next run. An entry is never cut across days. Other items pass through.
 
     Each used day becomes ONE Gusto shift from BACKFILL_START_HOUR whose note
     lists the work it covers ("FOR 10/27: note 1", blank line, "FOR 10/28:
     note 2"); `day shifts` are those, with `covers` naming each item's part.
-    A placed item carries `pieces` (its minutes per day) and `bf_key`.
-
-    With `whole` ("keep entries whole") an entry is never cut across days;
-    one longer than `max_day_hours` takes an untouched day to itself.
+    A placed item carries `pieces` (its day and minutes) and `bf_key`.
     """
-    per_day = _minutes(day_hours, DEFAULT_BACKFILL_DAY_HOURS)
-    max_day = max(per_day, _minutes(max_day_hours or day_hours, DEFAULT_BACKFILL_DAY_HOURS))
+    groups = {}
+    for item in plan:
+        if item.get("backfill"):
+            groups.setdefault(item["day"], []).append(item)
+    work_days = sorted(groups)
+    need = {work: sum(int(round(item["hours"] * 60)) for item in groups[work]) for work in work_days}
     used = {day: 0 for day in days}
+    assigned = {}
+    for work, day in zip(work_days, days):
+        assigned[work] = day
+        used[day] = need[work]
+    stuck = False
+    turn = 0  # whose turn it is to take the next extra work day
+    for work in work_days[len(days):]:
+        offset = None if stuck else next(
+            (k for k in range(len(days))
+             if used[days[(turn + k) % len(days)]] + need[work] <= max_day_minutes), None)
+        if offset is None:
+            stuck = True
+            continue
+        day = days[(turn + offset) % len(days)]
+        assigned[work] = day
+        used[day] += need[work]
+        turn = (turn + offset + 1) % len(days)
+
     covers = {day: [] for day in days}
-
-    def alloc(need, limit):
-        if whole:
-            day = next((d for d in days if limit - used[d] >= need), None)
-            if day is None and limit == max_day and need > max_day:
-                day = next((d for d in days if used[d] == 0), None)
-            return [(day, need)] if day else None
-        room = [(d, limit - used[d]) for d in days if limit - used[d] > 0]
-        if sum(r for _, r in room) < need:
-            return None
-        out = []
-        for d, r in room:
-            take = min(r, need)
-            out.append((d, take))
-            need -= take
-            if need <= 0:
-                break
-        return out
-
     placed, waiting = [], []
     for item in plan:
         if not item.get("backfill"):
             placed.append(item)
             continue
-        need = int(round(item["hours"] * 60))
-        got = None if waiting else (alloc(need, per_day) or alloc(need, max_day))
-        if not got:
+        day = assigned.get(item["day"])
+        if day is None:
             waiting.append(item)
             continue
+        minutes = int(round(item["hours"] * 60))
         key = f"{item['toggl_id']}:{'rest' if item.get('rest_of') else 'main'}"
-        for day, take in got:
-            used[day] += take
-            covers[day].append({"key": key, "toggl_id": item["toggl_id"], "work_day": item["day"],
-                                "minutes": take, "note": item["note"]})
-        placed.append(dict(item, bf_key=key, bucket_day=got[0][0].isoformat(),
-                           pieces=[{"day": d.isoformat(), "minutes": m, "hours": m / 60} for d, m in got]))
+        covers[day].append({"key": key, "toggl_id": item["toggl_id"], "work_day": item["day"],
+                            "minutes": minutes, "note": item["note"]})
+        placed.append(dict(item, bf_key=key, bucket_day=day.isoformat(),
+                           pieces=[{"day": day.isoformat(), "minutes": minutes, "hours": minutes / 60}]))
     day_shifts = []
     for day in days:
-        if not used[day]:
+        if not covers[day]:
             continue
+        covers[day].sort(key=lambda cover: cover["work_day"])
+        total = sum(cover["minutes"] for cover in covers[day])
         midnight = datetime(day.year, day.month, day.day).astimezone()
         # From 09:00, or earlier when the day holds more than fits before midnight.
-        start = midnight + timedelta(minutes=min(BACKFILL_START_HOUR * 60, max(0, 24 * 60 - 1 - used[day])))
+        start = midnight + timedelta(minutes=min(BACKFILL_START_HOUR * 60, max(0, 24 * 60 - 1 - total)))
         lines = []
         for cover in covers[day]:
             line = overflow_note(date.fromisoformat(cover["work_day"]), cover["note"])
             if line not in lines:
                 lines.append(line)
         day_shifts.append({"day": day.isoformat(), "start": start,
-                           "stop": start + timedelta(minutes=used[day]), "hours": used[day] / 60,
+                           "stop": start + timedelta(minutes=total), "hours": total / 60,
                            "note": "\n\n".join(lines), "covers": covers[day]})
     return placed, waiting, day_shifts
 
@@ -1294,13 +1289,8 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
     first_day_pref = prefs.get("gusto_sync_start_date") or ""
     first_day = date.fromisoformat(first_day_pref) if first_day_pref else None
     cycle = billing_cycle(prefs)
-    backfill = bool(prefs.get("gusto_weekend_backfill"))
-    try:
-        day_hours = float(prefs.get("gusto_backfill_day_hours") or DEFAULT_BACKFILL_DAY_HOURS)
-    except (TypeError, ValueError):
-        day_hours = DEFAULT_BACKFILL_DAY_HOURS
+    backfill = bool(prefs.get("gusto_backfill_unworked_days"))
     whole = bool(prefs.get("gusto_keep_entries_whole"))
-    max_day_hours = prefs.get("gusto_backfill_max_day_hours") or DEFAULT_BACKFILL_MAX_DAY_HOURS
 
     start, end = window or sync_window(now, state, first_day, cycle[0] if cycle else None)
     if start > end:  # e.g. "push hours from" is in the future
@@ -1336,7 +1326,10 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
         project_id = _project_id(project_name, projects_provider())
         if project_id is None:
             return fail(f"Toggl project {project_name!r} not found.")
-        entries = entries_provider(start, end) or []
+        # With backfill on, read through yesterday: days after the push
+        # window still count as worked or unworked. Only start..end is pushed.
+        through = max(end, now.date() - timedelta(days=1)) if backfill else end
+        entries = entries_provider(start, through) or []
     except Exception as exc:
         return fail(f"Could not read Toggl entries: {exc}")
 
@@ -1359,15 +1352,21 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
             plan, held = apply_cap(plan, state, summary["cap"], allow_surplus,
                                    shifts=existing, cycle=cycle, split=not whole)
             if any(item.get("backfill") for item in plan):
-                busy = {_shift_day(sh) for sh in existing}
-                busy |= {bounds[0].date() for bounds in
-                         (entry_bounds(e) for e in entries if str(e.get("project_id")) == str(project_id))
-                         if bounds}
+                busy = {bounds[0].date(): "Toggl time" for bounds in
+                        (entry_bounds(e) for e in entries if str(e.get("project_id")) == str(project_id))
+                        if bounds}
+                busy.update({_shift_day(sh): "Gusto shift" for sh in existing if _shift_day(sh)})
                 first = min(date.fromisoformat(item["bucket_day"]) for item in plan if item.get("backfill"))
                 # Through yesterday: a shift later today could still be in the future.
-                last = min(end, now.date() - timedelta(days=1))
+                last = now.date() - timedelta(days=1)
+                free_days = backfill_days(first, last, busy)
+                summary["backfill_days"] = {
+                    "first": first.isoformat(), "last": last.isoformat(),
+                    "unworked": [d.isoformat() for d in free_days],
+                    "worked": {d.isoformat(): why for d, why in sorted(busy.items()) if first <= d <= last},
+                }
                 plan, waiting, day_shifts = place_backfill(
-                    plan, backfill_days(first, last, busy), day_hours, whole, max_day_hours)
+                    plan, free_days)
                 summary["backfill_shifts"] = [_jsonable(shift) for shift in day_shifts]
                 summary["backfill_waiting_hours"] = round(sum(item["hours"] for item in waiting), 2)
                 summary["waiting_entries"] = [_jsonable(item) for item in waiting]
@@ -1649,30 +1648,56 @@ def main(argv=None):
             parser.error("--start and --end go together")
         window = (date.fromisoformat(args.start), date.fromisoformat(args.end))
 
+    prefs = load_preferences()
+    if window is None:
+        # Same dates as the dashboard's Push to Gusto: through today, so a
+        # dry run previews what the next real push will do.
+        first_day_pref = prefs.get("gusto_sync_start_date") or ""
+        cycle = billing_cycle(prefs)
+        window = manual_window(datetime.now(), load_state(),
+                               date.fromisoformat(first_day_pref) if first_day_pref else None,
+                               cycle[0] if cycle else None)
     if args.command == "dry-run":
-        _, summary = run_sync(load_preferences(), load_state(), dry_run=True, window=window)
+        _, summary = run_sync(prefs, load_state(), dry_run=True, window=window)
     else:
-        _, summary = run_locked(load_preferences(), window=window)
+        _, summary = run_locked(prefs, window=window)
+    days = summary.get("backfill_days")
+    if days:
+        def label(isos):
+            return ", ".join(date.fromisoformat(d).strftime("%b %-d") for d in isos) or "none"
+        print(f"  Backfill days, {label([days['first']])} to {label([days['last']])}:")
+        print(f"    unworked (used earliest first): {label(days['unworked'])}")
+        for why in ("Toggl time", "Gusto shift"):
+            skipped = [d for d, reason in days["worked"].items() if reason == why]
+            if skipped:
+                print(f"    skipped, {why}: {label(skipped)}")
+    # One list in date order: backfill shifts, shifts on their real dates, and
+    # everything that is NOT going to Gusto, so every entry is accounted for.
+    rows = []
     for shift in summary.get("backfill_shifts") or []:
-        covers = ", ".join(f"{date.fromisoformat(c['work_day']).strftime('%a %b %-d')} {c['minutes'] / 60:g}h"
-                           for c in shift["covers"])
-        print(f"  {shift['day']}  {shift['start'][11:16]}-{shift['stop'][11:16]}  "
-              f"{shift['hours']:.2f}h  [backfill of {covers}]")
-        for line in shift["note"].split("\n\n"):
-            print(f"      {line}")
-    for item in summary["planned"]:
-        if item.get("pieces"):
-            continue
-        tag = ("  (already in Gusto, entered by hand)" if item.get("covered")
-               else "  (already in Gusto)" if item.get("existing_shift_id") else "")
-        print(f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
-              f"{item['hours']:.2f}h  {item['note']}{tag}")
-    # Everything that is NOT going to Gusto, so the preview accounts for every entry.
-    for label, key in (("waiting for an unworked day", "waiting_entries"),
-                       ("held back, not pushed", "held_entries")):
+        works = [(date.fromisoformat(c["work_day"]).strftime("%a %b %-d"), c["minutes"] / 60)
+                 for c in shift["covers"]]
+        names = []
+        for name in dict.fromkeys(name for name, _ in works):
+            hours = sum(h for n, h in works if n == name)
+            names.append(name if len(set(n for n, _ in works)) == 1 else f"{name} {hours:g}h")
+        text = (f"  {shift['day']}  {shift['start'][11:16]}-{shift['stop'][11:16]}  "
+                f"{shift['hours']:.2f}h  [backfill of {', '.join(names)}]")
+        text += "".join(f"\n      {line}" for line in shift["note"].split("\n\n"))
+        rows.append((shift["day"], shift["start"], text))
+    for key, tag in (("planned", ""), ("waiting_entries", "  [waiting for an unworked day]"),
+                     ("held_entries", "  [held back, not pushed]")):
         for item in summary.get(key) or []:
-            print(f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
-                  f"{item['hours']:.2f}h  {item['note']}  [{label}]")
+            if item.get("pieces"):
+                continue
+            if key == "planned":
+                tag = ("  (already in Gusto, entered by hand)" if item.get("covered")
+                       else "  (already in Gusto)" if item.get("existing_shift_id") else "")
+            rows.append((item["day"], item["start"],
+                         f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
+                         f"{item['hours']:.2f}h  {item['note']}{tag}"))
+    for _, _, text in sorted(rows, key=lambda row: row[:2]):
+        print(text)
     for issue in summary["issues"]:
         print(f"  ! {issue['message']}")
     print(describe_result(summary))

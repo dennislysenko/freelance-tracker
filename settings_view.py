@@ -1209,25 +1209,17 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
         <select id="set_gusto_project">{gusto_options}</select>
     </div>
     <label class="br-toggle mcp-toggle">
-        <input type="checkbox" id="set_gusto_weekend_backfill"{' checked' if prefs.get("gusto_weekend_backfill") else ''}>
+        <input type="checkbox" id="set_gusto_backfill_unworked_days"{' checked' if prefs.get("gusto_backfill_unworked_days") else ''}>
         <span>Put closed-month hours on unworked days</span>
     </label>
-    <div class="gusto-row">
-        <span>Up to</span>
-        <input type="number" id="set_gusto_backfill_day_hours" min="1" max="24" step="0.5"
-               value="{_esc(str(prefs.get("gusto_backfill_day_hours") or 8))}" style="width: 64px">
-        <span>hours per day, at most</span>
-        <input type="number" id="set_gusto_backfill_max_day_hours" min="1" max="15" step="0.5"
-               value="{_esc(str(prefs.get("gusto_backfill_max_day_hours") or 12))}" style="width: 64px">
-        <span>when days run out</span>
-    </div>
     <div class="settings-help">
         Work after your last bill whose month is already closed in Gusto goes onto
         the open month&rsquo;s unworked days, earliest first: any day, weekday or
-        weekend, with no Gusto shift and no Toggl time on this project. Each day gets
-        one shift whose note lists the work it covers (&ldquo;FOR 10/27: &hellip;&rdquo;).
-        If the unworked days run out, days are combined up to the higher limit; the
-        rest waits. Off: those hours go on their real dates.
+        weekend, with no Gusto shift and no Toggl time on this project. Each day you
+        worked goes to one unworked day, as one shift noted &ldquo;FOR 10/27: &hellip;&rdquo;.
+        Only if there are more work days than unworked days do days double up, going
+        round the unworked days again in order. Off: those hours go on their real
+        dates.
     </div>
     <label class="br-toggle mcp-toggle">
         <input type="checkbox" id="set_gusto_keep_entries_whole"{' checked' if prefs.get("gusto_keep_entries_whole") else ''}>
@@ -1235,8 +1227,8 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
     </label>
     <div class="settings-help">
         Never cut a Toggl entry in two. The entry that would cross the monthly cap is
-        held back whole (the month stops a little under the cap), and a backfill
-        puts each entry on one day. Off: the crossing entry is split at the cap.
+        held back whole, so the month stops a little under the cap. Off: the
+        crossing entry is split at the cap.
     </div>
     <div class="gusto-status">{gusto_login_line} &middot; {_esc(gusto_status["meta"])}</div>
     <div class="gusto-status">{_esc(gusto_status["next_deadline"])}</div>
@@ -1710,10 +1702,8 @@ def generate_settings_js():
         return {
             gusto_sync_enabled: settingsReadBool('set_gusto_sync_enabled'),
             gusto_project: (document.getElementById('set_gusto_project') || {}).value || '',
-            gusto_weekend_backfill: settingsReadBool('set_gusto_weekend_backfill'),
+            gusto_backfill_unworked_days: settingsReadBool('set_gusto_backfill_unworked_days'),
             gusto_keep_entries_whole: settingsReadBool('set_gusto_keep_entries_whole'),
-            gusto_backfill_max_day_hours: parseFloat((document.getElementById('set_gusto_backfill_max_day_hours') || {}).value) || 12,
-            gusto_backfill_day_hours: parseFloat((document.getElementById('set_gusto_backfill_day_hours') || {}).value) || 8,
             upwork_reminders_enabled: settingsReadBool('set_upwork_reminders_enabled'),
             assume_all_billable: settingsReadBool('set_assume_all_billable'),
             upwork_browser: (document.getElementById('set_upwork_browser') || {}).value || '',

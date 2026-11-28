@@ -734,22 +734,14 @@ class PreferencesWindowController:
         view.addSubview_(gusto_project_field)
         self.widgets['gusto_project'] = gusto_project_field
         y -= 32
-        self.widgets['gusto_weekend_backfill'] = self._create_checkbox(
-            view, "Closed-month hours on unworked days. Hrs/day, max:", 20, y,
-            bool(self.current_prefs.get('gusto_weekend_backfill', False)),
+        self.widgets['gusto_backfill_unworked_days'] = self._create_checkbox(
+            view, "Put closed-month hours on unworked days", 20, y,
+            bool(self.current_prefs.get('gusto_backfill_unworked_days', False)),
         )
         self.widgets['gusto_keep_entries_whole'] = self._create_checkbox(
-            view, "Keep whole", 452, y,
+            view, "Keep entries whole", 330, y,
             bool(self.current_prefs.get('gusto_keep_entries_whole', False)),
         )
-        backfill_max_field = NSTextField.alloc().initWithFrame_(NSMakeRect(406, y, 40, 24))
-        backfill_max_field.setStringValue_(str(self.current_prefs.get('gusto_backfill_max_day_hours', 12) or 12))
-        view.addSubview_(backfill_max_field)
-        self.widgets['gusto_backfill_max_day_hours'] = backfill_max_field
-        backfill_hours_field = NSTextField.alloc().initWithFrame_(NSMakeRect(362, y, 40, 24))
-        backfill_hours_field.setStringValue_(str(self.current_prefs.get('gusto_backfill_day_hours', 8) or 8))
-        view.addSubview_(backfill_hours_field)
-        self.widgets['gusto_backfill_day_hours'] = backfill_hours_field
         y -= 32
         self.widgets['upwork_reminders_enabled'] = self._create_checkbox(
             view, "Remind me before Upwork's weekly lock. Browser:", 20, y,
@@ -956,14 +948,6 @@ class PreferencesWindowController:
                 popup.lastItem().setRepresentedObject_(selected_id)
                 title_for_selected = fallback_title
             popup.selectItemWithTitle_(title_for_selected)
-
-    def _backfill_hours_value(self, key='gusto_backfill_day_hours', default=8):
-        """A backfill hours field as a number (the default when blank or not a number)."""
-        try:
-            value = float(str(self.widgets[key].stringValue()).strip() or default)
-        except ValueError:
-            return default
-        return int(value) if value.is_integer() else value
 
     def _create_checkbox(self, parent, label_text, x, y, checked):
         """Helper: create checkbox."""
@@ -1256,9 +1240,7 @@ class PreferencesWindowController:
             'mcp_write_enabled': self.widgets['mcp_write_enabled'].state() == NSOnState,
             'gusto_sync_enabled': self.widgets['gusto_sync_enabled'].state() == NSOnState,
             'gusto_project': str(self.widgets['gusto_project'].stringValue() or '').strip(),
-            'gusto_weekend_backfill': self.widgets['gusto_weekend_backfill'].state() == NSOnState,
-            'gusto_backfill_day_hours': self._backfill_hours_value(),
-            'gusto_backfill_max_day_hours': self._backfill_hours_value('gusto_backfill_max_day_hours', 12),
+            'gusto_backfill_unworked_days': self.widgets['gusto_backfill_unworked_days'].state() == NSOnState,
             'gusto_keep_entries_whole': self.widgets['gusto_keep_entries_whole'].state() == NSOnState,
             'upwork_reminders_enabled': self.widgets['upwork_reminders_enabled'].state() == NSOnState,
             'upwork_browser': str(self.widgets['upwork_browser'].stringValue() or '').strip() or 'Google Chrome',
@@ -1389,9 +1371,7 @@ class PreferencesWindowController:
             self.widgets['mcp_write_enabled'].setState_(NSOffState)
             self.widgets['gusto_sync_enabled'].setState_(NSOffState)
             self.widgets['gusto_project'].setStringValue_("")
-            self.widgets['gusto_weekend_backfill'].setState_(NSOffState)
-            self.widgets['gusto_backfill_day_hours'].setStringValue_("8")
-            self.widgets['gusto_backfill_max_day_hours'].setStringValue_("12")
+            self.widgets['gusto_backfill_unworked_days'].setState_(NSOffState)
             self.widgets['gusto_keep_entries_whole'].setState_(NSOffState)
             self.widgets['upwork_reminders_enabled'].setState_(NSOnState)
             self.widgets['upwork_browser'].setStringValue_("Google Chrome")
