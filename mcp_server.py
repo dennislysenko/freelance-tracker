@@ -489,7 +489,9 @@ def build_project_rules() -> Dict[str, Any]:
         "days_off_keywords": prefs.get("days_off_keywords", []),
         "rules_plain_english": rules + [
             "Entries marked non-billable in Toggl never count toward earnings, targets, caps, "
-            "carryover, the projection, invoices or Gusto; they are reported separately."
+            "carryover, the projection, invoices or Gusto; they are reported separately. "
+            "Exceptions: on a Toggl plan without billable rates (the free plan) or with "
+            "'Assume all hours are billable' on, every entry counts."
         ],
         "pacing_bands": (
             "Bands on pace_ratio (hours% / calendar%): >=1.5 well_ahead, >=1.15 ahead, "

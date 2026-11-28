@@ -50,6 +50,11 @@ The **WebKit dashboard popover** (`dashboard_panel.py`) is the canonical user in
 
 ### Non-billable time
 - Toggl's per-entry **billable** flag decides whether time counts. An entry with `billable: false` (e.g. time spent fixing your own bug) counts toward **nothing**: earnings, `fixed_monthly` targets and carryover, `hourly_with_cap` caps and cap-fill dates, `last_billed_date` unbilled hours, worked days and the month projection, CSV exports, Stripe draft invoices, and Gusto pushes. Only an explicit `false` excludes an entry (`toggl_data.is_billable_entry`)
+- **The flag only counts where it can be set.** Toggl's free plan has no billable rates, so every entry it returns is `billable: false`. Per workspace (`toggl_data._billable_policy`):
+  1. **Settings → Toggl → "Assume all hours are billable"** (`assume_all_billable`, default off; also in the native window's Work Planning tab) counts every entry, overriding the rest
+  2. Otherwise Toggl's plan decides: `GET /me/features` lists a `billable_rates` feature per workspace. Disabled → the flag is ignored and all time counts; enabled → the flag is respected. 1 call for all workspaces, cached in `~/Library/Caches/TogglMenuBar/workspace_features.json` for `cache_ttl_projects` (24h), only looked up when a `billable: false` entry is seen; 0 calls in cache-only mode (MCP)
+  3. Plan unknown (lookup failed and never cached, or a cache-only process before the app cached it): if the cached day shards of the last 90 days hold no `billable: true` entry for that workspace, the flag is treated as never set and all time counts
+  - A paid workspace with deliberate non-billable entries is unchanged: step 2 says billable rates are on, so those entries stay excluded
 - It stays **visible**: Today/This Week rows of paying projects read `$X (9.0h +1.5h non-billable)`, non-billable time blocks are tagged `non-billable`, and monthly rows get a `↳ +5.0h non-billable, not counted (14.0h total)` line under the pacing bar. Projects with no rate show all their time with no split
 - In the period data, a project's `hours` is billable hours; `non_billable_hours` and `total_hours` sit alongside (also at the period level)
 - Toggl applies the project's default billable setting to new entries, so entries on a project that is non-billable in Toggl come in non-billable unless they are marked billable when logged
@@ -93,6 +98,7 @@ Every project can have an optional definition in the `projects` preference key. 
 - Projection: `min(pace_projected_hours, cap_hours) × rate` — projection line notes "(capped at $X)" when clamped
 - Monthly progress bar (without `last_billed_date`): numerator = current month hours, denominator = `cap_hours - carryover` (carryover adjusts the denominator)
 - Optional `last_billed_date` (YYYY-MM-DD): when set, unbilled hours are counted from that date + 1 day through today, crossing month boundaries. Replaces carryover-based tracking for projects with non-calendar billing cycles. Fetches the full date range from the Toggl API (1 call, cached daily).
+  - Non-billable hours on the row (`↳ +Xh non-billable, not counted`) cover the same window as the unbilled hours, not just the calendar month, so a cycle that started last month counts its last-month time too
   - Monthly progress bar: numerator = all unbilled hours since last_billed_date, denominator = raw `cap_hours` (no carryover adjustment)
   - Pacing marker + status: compares capped progress against the billing-cycle window from `last_billed_date + 1 day` through the end of the following month, instead of the current calendar month. Pacing label uses early-cycle Bayesian shrinkage (see Pacing decision tree below).
   - Projection: `min(unbilled_hours + daily_avg_since_date × remaining_biz_days_in_billing_cycle, cap_hours) × rate`
@@ -206,6 +212,7 @@ Client B: 8.5h / 12h (71%)     ← denominator adjusted by carryover
 - Typical API call cost:
   - background / on-demand reads: 0-1 calls when required day shards are already cached, otherwise one call per missing merged range
   - manual `Refresh Now`: typically 2-5 calls depending on overlapping dashboard, billing-cycle, and carryover ranges
+  - workspace plan (`GET /me/features`, to know whether the billable flag counts): at most 1 call per 24h, only when a non-billable entry is seen and the setting is off
   - `Clear All Caches`: variable; the next dashboard render and any later export/invoice flows will fetch whatever data is no longer cached
 - Running Toggl entries and any non-positive durations are excluded from earnings/hour totals so live timers cannot corrupt dashboard totals
 

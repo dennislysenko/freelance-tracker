@@ -40,7 +40,18 @@ _SETTINGS_KEYS = (
     "gusto_sync_start_date",
     "upwork_reminders_enabled",
     "upwork_browser",
+    "assume_all_billable",
 )
+
+
+def _forget_billable_policy():
+    """Let a changed "Assume all hours are billable" apply on the next render."""
+    try:
+        import toggl_data
+
+        toggl_data.reset_billable_policy()
+    except Exception:
+        pass
 
 
 def _safe_float(value):
@@ -223,7 +234,8 @@ def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
         if key in payload:
             value = payload[key]
             if key in ("mcp_enabled", "mcp_anonymize", "mcp_write_enabled",
-                       "gusto_sync_enabled", "upwork_reminders_enabled"):
+                       "gusto_sync_enabled", "upwork_reminders_enabled",
+                       "assume_all_billable"):
                 value = bool(value)
             elif key in ("gusto_project", "gusto_sync_start_date"):
                 value = str(value or "").strip()
@@ -303,6 +315,7 @@ def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
     # Persist
     if prefs_changed:
         save_preferences(new_prefs)
+        _forget_billable_policy()
     if integrations_changed and integration_settings is not None:
         save_integration_settings(integration_settings)
     if carryover_writes:

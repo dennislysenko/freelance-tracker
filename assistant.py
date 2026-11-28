@@ -204,7 +204,7 @@ class AssistantSession:
             except ValueError:
                 continue
             hours = seconds / 3600
-            billable = entry.get("billable", True) is not False
+            billable = _is_billable(entry)
             total += hours
             if not billable:
                 non_billable += hours
@@ -366,6 +366,12 @@ def _describe_assistant_turn(turn):
         )
         parts.append("Proposed entries:\n" + "\n".join(lines) + f"\n{state}")
     return "\n".join(parts)
+
+
+def _is_billable(entry):
+    import toggl_data
+
+    return toggl_data.is_billable_entry(entry)
 
 
 def _default_projects():

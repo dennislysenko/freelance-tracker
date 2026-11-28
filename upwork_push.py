@@ -142,7 +142,9 @@ def _parse(ts):
 
 
 def _is_billable(entry):
-    return (entry or {}).get("billable", True) is not False
+    import toggl_data
+
+    return toggl_data.is_billable_entry(entry)
 
 
 def build_blocks(entries, project_id):

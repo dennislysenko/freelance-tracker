@@ -45,10 +45,12 @@ You MUST:
 **Toggl API has rate limits. Minimizing API calls is CRITICAL.**
 
 Current API usage per operation:
-- **Refresh Now**: 0-2 calls (0 if cached, 1-2 if stale)
+- **Refresh Now**: 0-3 calls (0 if cached, 1-3 if stale)
   - Projects: 1 call (cached for 24h)
   - Time entries: 1 call (cached for 30min)
+  - Workspace plan: 1 call (cached for 24h; see below)
 - **Refresh Projects**: 1 call (forces project refresh)
+- **Workspace plan** (`GET /me/features`, whether Toggl's billable flag counts): 1 call per `cache_ttl_projects` (24h), only when a non-billable entry is seen and "Assume all hours are billable" is off; 0 in cache-only mode
 
 **When adding new features:**
 1. ALWAYS check if data can be cached

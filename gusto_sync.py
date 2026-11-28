@@ -404,8 +404,11 @@ def _parse(ts):
 
 
 def is_billable(entry):
-    """Toggl's per-entry billable flag; same rule as toggl_data.is_billable_entry."""
-    return (entry or {}).get("billable", True) is not False
+    """Toggl's per-entry billable flag, read by toggl_data.is_billable_entry
+    (which ignores it on Toggl plans without billable rates)."""
+    import toggl_data
+
+    return toggl_data.is_billable_entry(entry)
 
 
 def entry_bounds(entry):

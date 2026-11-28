@@ -217,7 +217,15 @@ class PreferencesWindowController:
             view, "Days Off Keywords:", 20, y,
             ", ".join(self.current_prefs.get('days_off_keywords', []))
         )
-        y -= 50
+        y -= 40
+
+        # Count non-billable Toggl entries too (auto-on for plans without
+        # billable rates; this forces it everywhere)
+        self.widgets['assume_all_billable'] = self._create_checkbox(
+            view, "Assume all hours are billable", 20, y,
+            bool(self.current_prefs.get('assume_all_billable', False)),
+        )
+        y -= 40
 
         # Project targets header
         label = NSTextField.alloc().initWithFrame_(NSMakeRect(20, y, 500, 20))
@@ -990,6 +998,9 @@ class PreferencesWindowController:
         self.widgets['days_off_keywords'].setStringValue_(
             ", ".join(self.current_prefs.get('days_off_keywords', []))
         )
+        self.widgets['assume_all_billable'].setState_(
+            NSOnState if self.current_prefs.get('assume_all_billable', False) else NSOffState
+        )
 
         self.widgets['toggl_api_token'].setStringValue_(self.current_integrations.get('TOGGL_API_TOKEN', ''))
         self.widgets['toggl_workspace_id'].setStringValue_(self.current_integrations.get('TOGGL_WORKSPACE_ID', ''))
@@ -1222,6 +1233,7 @@ class PreferencesWindowController:
             'gusto_project': str(self.widgets['gusto_project'].stringValue() or '').strip(),
             'upwork_reminders_enabled': self.widgets['upwork_reminders_enabled'].state() == NSOnState,
             'upwork_browser': str(self.widgets['upwork_browser'].stringValue() or '').strip() or 'Google Chrome',
+            'assume_all_billable': self.widgets['assume_all_billable'].state() == NSOnState,
         })
 
         integration_settings = {
@@ -1261,6 +1273,11 @@ class PreferencesWindowController:
         # Save
         save_preferences(new_prefs)
         save_integration_settings(integration_settings)
+        try:
+            import toggl_data
+            toggl_data.reset_billable_policy()
+        except Exception:
+            pass
         self.current_integrations = integration_settings
 
         # Flash "Saved ✓" on the Save button briefly
@@ -1345,6 +1362,7 @@ class PreferencesWindowController:
             self.widgets['gusto_project'].setStringValue_("")
             self.widgets['upwork_reminders_enabled'].setState_(NSOnState)
             self.widgets['upwork_browser'].setStringValue_("Google Chrome")
+            self.widgets['assume_all_billable'].setState_(NSOffState)
 
             # Clear all project target fields
             for i in range(self.PROJECT_TARGET_ROWS):

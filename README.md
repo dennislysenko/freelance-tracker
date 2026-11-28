@@ -17,7 +17,7 @@ A macOS menu bar app that tracks your daily, weekly, and monthly freelance earni
 - 🧾 **Invoice-date pacing** for capped projects — paces from your last bill, not the 1st of the month
 - 💼 **Project definitions** with billing types: hourly, capped hourly, and fixed monthly
 - 🔁 **Carryover tracking** for capped and fixed-monthly projects across months
-- 🚫 **Non-billable time** — entries you mark non-billable in Toggl (say, fixing your own bug) are shown next to your hours ("+1.5h non-billable") but never count toward earnings, targets, caps, carryover, the projection, CSV exports, invoices, or Gusto
+- 🚫 **Non-billable time** — entries you mark non-billable in Toggl (say, fixing your own bug) are shown next to your hours ("+1.5h non-billable") but never count toward earnings, targets, caps, carryover, the projection, CSV exports, invoices, or Gusto. On Toggl's free plan (no billable rates, so Toggl marks every entry non-billable) all your time counts automatically; **Settings → Toggl → Assume all hours are billable** forces that on any plan
 - 🕐 **Last update timestamp**
 - 🧹 **Clear All Caches** action in the dashboard refresh menu for heavy cache recovery
 - 📂 **Open Cache Folder** action in the dashboard refresh menu for quick Finder access

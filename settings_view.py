@@ -987,6 +987,7 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
         </div>
         """
 
+    assume_all_billable = bool(prefs.get("assume_all_billable", False))
     toggl_detail = f"""
     {field("Toggl API Token", "set_toggl_token", token, "password")}
     {field("Toggl Workspace ID", "set_toggl_workspace", workspace, "text")}
@@ -994,6 +995,15 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
         Required. Everything else in this app reads from Toggl; without a token
         the dashboard cannot load. Find your token at
         <code>track.toggl.com/profile</code>.
+    </div>
+    <label class="br-toggle mcp-toggle">
+        <input type="checkbox" id="set_assume_all_billable"{' checked' if assume_all_billable else ''}>
+        <span>Assume all hours are billable</span>
+    </label>
+    <div class="settings-help">
+        Counts every Toggl entry toward earnings, targets and caps, even ones marked
+        non-billable. Leave it off to respect Toggl&rsquo;s billable flag. On a Toggl plan
+        without billable rates (the free plan) every entry already counts, automatically.
     </div>
     """
 
@@ -1671,6 +1681,7 @@ def generate_settings_js():
             gusto_sync_enabled: settingsReadBool('set_gusto_sync_enabled'),
             gusto_project: (document.getElementById('set_gusto_project') || {}).value || '',
             upwork_reminders_enabled: settingsReadBool('set_upwork_reminders_enabled'),
+            assume_all_billable: settingsReadBool('set_assume_all_billable'),
             upwork_browser: (document.getElementById('set_upwork_browser') || {}).value || '',
             mcp_enabled: settingsReadBool('set_mcp_enabled'),
             mcp_anonymize: settingsReadBool('set_mcp_anonymize'),

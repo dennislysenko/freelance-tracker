@@ -646,8 +646,167 @@ def is_billable_entry(entry):
     count toward targets, caps, carryover, earnings, the projection, invoices
     or Gusto; they are only shown alongside the billable hours. Only an
     explicit false excludes an entry, so data without the field still counts.
+
+    The flag is only meaningful where the user can set it. On Toggl plans
+    without billable rates (the free plan) every entry comes back
+    billable:false, so it is ignored there; see `_billable_policy`.
     """
-    return (entry or {}).get("billable", True) is not False
+    entry = entry or {}
+    if entry.get("billable", True) is not False:
+        return True
+    assume_all, flag_ignored_workspaces = _billable_policy()
+    if assume_all:
+        return True
+    workspace_id = entry.get("workspace_id", entry.get("wid"))
+    return workspace_id is not None and str(workspace_id) in flag_ignored_workspaces
+
+
+# --- Whether Toggl's billable flag means anything ---------------------------
+#
+# Toggl's free plan has no billable rates, so every entry it returns is
+# billable:false and a free-plan user would see all their time as
+# non-billable. Per workspace, in order:
+#   1. The "Assume all hours are billable" setting overrides everything.
+#   2. Toggl's plan: GET /me/features lists a `billable_rates` feature per
+#      workspace. Disabled -> the flag is ignored; enabled -> it is respected.
+#      One call for all workspaces, cached like projects (24h by default).
+#   3. Plan unknown (call failed, never cached, cache-only process): if the
+#      cached entries of the last BILLABLE_LOOKBACK_DAYS hold no billable:true
+#      entry for that workspace, the flag is treated as never set.
+
+BILLABLE_FEATURE_NAME = "billable_rates"
+BILLABLE_LOOKBACK_DAYS = 90
+_BILLABLE_POLICY_TTL_SECONDS = 5
+_billable_policy_memo = {"at": 0.0, "value": None}
+
+
+def reset_billable_policy():
+    """Forget the memoised policy (after settings or plan info change)."""
+    _billable_policy_memo["at"] = 0.0
+    _billable_policy_memo["value"] = None
+
+
+def _billable_policy():
+    """(assume_all, workspace ids whose billable flag is ignored), memoised briefly.
+
+    `is_billable_entry` runs once per entry, so the inputs (preferences, the
+    plan cache, the lookback scan) are read at most every few seconds.
+    """
+    now = datetime.now().timestamp()
+    memo = _billable_policy_memo
+    if memo["value"] is not None and now - memo["at"] < _BILLABLE_POLICY_TTL_SECONDS:
+        return memo["value"]
+    try:
+        assume_all = bool(load_preferences().get("assume_all_billable", False))
+    except Exception:
+        assume_all = False
+    ignored = set()
+    if not assume_all:
+        support = get_workspace_billable_support()
+        ignored = {ws for ws, supported in support.items() if supported is False}
+        ignored |= {ws for ws in _workspaces_without_billable_entries()
+                    if ws not in support}
+    memo["value"] = (assume_all, frozenset(ignored))
+    memo["at"] = now
+    return memo["value"]
+
+
+def _parse_billable_support(payload):
+    """{workspace id: bool} from a GET /me/features payload.
+
+    Workspaces whose feature list has no `billable_rates` entry are left out
+    (unknown), so the data fallback decides for them.
+    """
+    support = {}
+    if not isinstance(payload, list):
+        return support
+    for item in payload:
+        if not isinstance(item, dict) or item.get("workspace_id") is None:
+            continue
+        for feature in item.get("features") or []:
+            if isinstance(feature, dict) and feature.get("name") == BILLABLE_FEATURE_NAME:
+                support[str(item["workspace_id"])] = bool(feature.get("enabled"))
+                break
+    return support
+
+
+def _read_billable_support_cache(cache_file):
+    try:
+        with open(cache_file, "r") as f:
+            data = json.load(f)
+        return {str(k): bool(v) for k, v in (data.get("workspaces") or {}).items()}
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def get_workspace_billable_support():
+    """{workspace id: whether its Toggl plan has billable rates}, cached.
+
+    1 Toggl call (GET /me/features) per `cache_ttl_projects`, shared with the
+    projects refresh cadence; 0 in cache-only mode. Never raises: on any
+    failure it returns the stale cache, or {} (unknown) when there is none.
+    """
+    cache_file = CACHE_DIR / "workspace_features.json"
+    cached = _read_billable_support_cache(cache_file) if cache_file.exists() else None
+    if cached is not None:
+        try:
+            ttl = load_preferences().get("cache_ttl_projects", 86400)
+        except Exception:
+            ttl = 86400
+        age = datetime.now().timestamp() - cache_file.stat().st_mtime
+        if age < ttl or CACHE_ONLY or is_currently_rate_limited():
+            return cached
+    if CACHE_ONLY:
+        return {}
+    try:
+        support = _fetch_workspace_billable_support()
+    except Exception as e:
+        log_api_request("/me/features", "GET", error=str(e))
+        return cached or {}
+    if support is None:
+        return cached or {}
+    try:
+        with open(cache_file, "w") as f:
+            json.dump({"workspaces": support}, f)
+    except OSError:
+        pass
+    return support
+
+
+def _fetch_workspace_billable_support():
+    """One GET /me/features call -> {workspace id: bool}, or None on a non-200."""
+    url = f"{BASE_URL}/me/features"
+    response = requests.get(url, auth=(_get_api_token(), "api_token"), timeout=10)
+    if response.status_code != 200:
+        log_api_request("/me/features", "GET", status_code=response.status_code,
+                        rate_limited=response.status_code in (402, 429))
+        return None
+    log_api_request("/me/features", "GET", status_code=response.status_code)
+    return _parse_billable_support(response.json())
+
+
+def _workspaces_without_billable_entries(today=None):
+    """Workspace ids seen in the cached entries of the lookback window that
+    have no billable:true entry there. Reads day shards only (0 API calls)."""
+    if today is None:
+        today = datetime.now().astimezone().date()
+    seen = set()
+    with_billable = set()
+    for offset in range(BILLABLE_LOOKBACK_DAYS):
+        day = today - timedelta(days=offset)
+        path = ENTRY_CACHE_DIR / f"{day.isoformat()}.json"
+        if not path.exists():
+            continue
+        payload = _load_entry_day_payload(day)
+        for e in (payload or {}).get("entries", []) or []:
+            ws = e.get("workspace_id", e.get("wid"))
+            if ws is None:
+                continue
+            ws = str(ws)
+            seen.add(ws)
+            if e.get("billable", True) is not False:
+                with_billable.add(ws)
+    return seen - with_billable
 
 
 def _rewrite_shard(day, mutate):
@@ -892,11 +1051,17 @@ def compute_lbd_cap_fill_date(project_name, last_billed_date, cap_hours, project
     return _calculate_cap_fill_date(hours_by_day, cap_hours)
 
 
-def _lbd_entries(project_name, last_billed_date, projects_map):
-    """Finished billable entries on a project since its last billed date."""
+def _lbd_all_entries(project_name, last_billed_date, projects_map):
+    """Finished entries on a project since its last billed date, billable or not."""
     return [e for e in get_entries_since_date(last_billed_date + timedelta(days=1))
             if (projects_map.get(str(e.get('project_id')), {}).get('name') == project_name
-                and e.get('duration', 0) > 0 and is_billable_entry(e))]
+                and e.get('duration', 0) > 0)]
+
+
+def _lbd_entries(project_name, last_billed_date, projects_map):
+    """Finished billable entries on a project since its last billed date."""
+    return [e for e in _lbd_all_entries(project_name, last_billed_date, projects_map)
+            if is_billable_entry(e)]
 
 
 def _lbd_hours_by_day(project_name, last_billed_date, projects_map, entries=None):
@@ -1006,14 +1171,20 @@ def calculate_period_earnings(period):
                     last_billed = datetime.strptime(defn['last_billed_date'], '%Y-%m-%d').date()
                 except ValueError:
                     continue
-                lbd_entries = _lbd_entries(proj_name, last_billed, projects_map)
+                lbd_all = _lbd_all_entries(proj_name, last_billed, projects_map)
+                lbd_entries = [e for e in lbd_all if is_billable_entry(e)]
                 hours_by_day = _lbd_hours_by_day(proj_name, last_billed, projects_map, lbd_entries)
                 unbilled_h = sum(hours_by_day.values())
+                # Non-billable time over the same window as the billable hours,
+                # not the calendar month: the cycle can start before the 1st.
+                lbd_non_billable_h = sum(
+                    e['duration'] / 3600 for e in lbd_all if not is_billable_entry(e))
                 worked_days_count = len(hours_by_day)
                 cap_hours = defn.get('cap_hours', 0)
                 hourly_rate = defn.get('hourly_rate', 0)
                 lbd_results[proj_name] = {
                     'hours': unbilled_h,
+                    'non_billable_hours': lbd_non_billable_h,
                     'earnings': min(unbilled_h, cap_hours) * hourly_rate,
                     'rate': hourly_rate,
                     'cap_fill_date': _calculate_cap_fill_date(hours_by_day, cap_hours),
@@ -1135,6 +1306,7 @@ def calculate_period_earnings(period):
                     # last_billed_date mode: use unbilled hours since that date
                     hours = lbd_results[project_name]['hours']
                     project_entry["hours"] = hours
+                    project_entry["non_billable_hours"] = lbd_results[project_name]['non_billable_hours']
                     project_entry["total_hours"] = hours + project_entry["non_billable_hours"]
                     earnings = lbd_results[project_name]['earnings']
                     project_entry["cap_fill_date"] = lbd_results[project_name].get('cap_fill_date')
@@ -1167,12 +1339,12 @@ def calculate_period_earnings(period):
     if period == "monthly":
         processed_names = {p['name'] for p in all_projects_list}
         for proj_name, lbd in lbd_results.items():
-            if proj_name not in processed_names and lbd['hours'] > 0:
+            if proj_name not in processed_names and (lbd['hours'] > 0 or lbd['non_billable_hours'] > 0):
                 entry = {
                     'name': proj_name,
                     'hours': lbd['hours'],
-                    'non_billable_hours': 0.0,
-                    'total_hours': lbd['hours'],
+                    'non_billable_hours': lbd['non_billable_hours'],
+                    'total_hours': lbd['hours'] + lbd['non_billable_hours'],
                     'earnings': lbd['earnings'],
                     'cap_fill_date': lbd.get('cap_fill_date'),
                     'cap_reached': lbd.get('cap_reached'),
