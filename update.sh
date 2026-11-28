@@ -43,7 +43,21 @@ echo "Done."
 echo ""
 
 echo "Updating dependencies..."
-"$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+VENV_DIR="$INSTALL_DIR/venv"
+# A venv links to the Python that created it. If that Python has since been
+# removed or upgraded (e.g. by `brew upgrade`), the links dangle and pip
+# cannot run, so rebuild the venv from scratch.
+if ! "$VENV_DIR/bin/python3" -c '' >/dev/null 2>&1; then
+  echo "Python environment is missing or broken; rebuilding..."
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required but not found."
+    echo "  Install it with: brew install python"
+    exit 1
+  fi
+  rm -rf "$VENV_DIR"
+  python3 -m venv "$VENV_DIR"
+fi
+"$VENV_DIR/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
 echo "Done."
 echo ""
 
