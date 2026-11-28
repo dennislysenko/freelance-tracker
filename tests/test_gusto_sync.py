@@ -898,3 +898,152 @@ def test_dry_run_reports_hand_entered_mismatch_without_writing():
                             projects_provider=lambda: {PROJECT_ID: {"name": "Acme"}})
     assert [i["kind"] for i in summary["issues"]] == ["hand_entered_mismatch"]
     assert session.added == []
+
+
+# --- billing-cycle cap and weekend backfill --------------------------------------
+
+LBD_PREFS = {**PREFS, "projects": {"Acme": {"billing_type": "hourly_with_cap", "hourly_rate": 100,
+                                            "cap_hours": 20, "last_billed_date": "2026-10-22"}}}
+SAT_NOV_28 = datetime(2026, 11, 28, 13, 0)
+
+
+def _cycle_entries():
+    return [
+        _entry(1, _local(2026, 10, 23, 9), 6 * 60, "db work"),     # Fri, after the last bill
+        _entry(2, _local(2026, 10, 26, 9), 7 * 60, "radar"),        # Mon
+        _entry(3, _local(2026, 10, 27, 9), 7 * 60, "tiles"),        # Tue
+        _entry(4, _local(2026, 11, 2, 9), 7 * 60, "pipeline"),
+        _entry(5, _local(2026, 11, 3, 9), 7 * 60, "alerts"),
+    ]
+
+
+def _billed_october():
+    # Oct 1-22 already in Gusto (billed): 19h, which must not use this cycle's cap.
+    return [_hand_shift(f"o{d}", 2026, 10, d, 9, 60 * 19 // 3 if d < 3 else 60 * 19 // 3, "billed")
+            for d in (1, 2, 5)]
+
+
+def _run_cycle(prefs, entries, state=None, existing=(), dry_run=False, now=SAT_NOV_28):
+    session = RecordingShifts(existing)
+    return session, g.run_sync(
+        prefs, state or {"pushed": {}}, now=now, dry_run=dry_run,
+        session_factory=_factory(session),
+        entries_provider=lambda start, end: [e for e in entries
+                                             if start <= g.entry_bounds(e)[0].date() <= end],
+        projects_provider=lambda: {PROJECT_ID: {"name": "Acme"}},
+    )
+
+
+class RecordingShifts(FakeSession):
+    def __init__(self, existing=()):
+        super().__init__(existing=existing)
+        self.ranges = []
+
+    def list_shifts(self, tracker_id, start, end):
+        self.ranges.append((start, end))
+        return super().list_shifts(tracker_id, start, end)
+
+
+def test_billing_cycle_runs_from_the_day_after_the_last_bill():
+    assert g.billing_cycle(LBD_PREFS) == (date(2026, 10, 23), date(2026, 11, 30))
+    assert g.billing_cycle(CAPPED_PREFS) is None
+    cycle = g.billing_cycle(LBD_PREFS)
+    assert g.period_key(date(2026, 10, 22), cycle) == "2026-10"
+    assert g.period_key(date(2026, 10, 23), cycle) == "2026-10-23..2026-11-30"
+    assert g._month_label("2026-10-23..2026-11-30") == "Oct 23–Nov 30"
+    # Billed through a month end: the cycle is a calendar month and reads as one.
+    month_end = {**PREFS, "projects": {"Acme": {**LBD_PREFS["projects"]["Acme"],
+                                                "last_billed_date": "2026-10-31"}}}
+    assert g.period_key(date(2026, 11, 5), g.billing_cycle(month_end)) == "2026-11"
+
+
+def test_cap_covers_the_billing_cycle_not_each_month():
+    # Without backfill: hours since the last bill fill one 20h cap on their real
+    # dates; the billed October hours in Gusto do not use it up.
+    prefs = LBD_PREFS
+    session, (state, summary) = _run_cycle(prefs, _cycle_entries(), existing=_billed_october())
+
+    pushed_days = sorted(a["clock_in"].date().isoformat() for a in session.added)
+    assert pushed_days == ["2026-10-23", "2026-10-26", "2026-10-27"]
+    assert summary["held"] == [{"month": "2026-10-23..2026-11-30", "hours": 14.0, "entries": 2, "room": 0.0}]
+    assert g.held_text(summary["held"][0], 20) == "Oct 23–Nov 30: 20h cap filled, 14h over not pushed"
+    # The window reached back to the cycle start and the listing covers it.
+    assert summary["start"] == "2026-10-23"
+    assert session.ranges[0][0] == date(2026, 10, 1)
+
+
+def test_weekend_backfill_puts_closed_month_work_on_free_weekend_days():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_day_hours": 8}
+    busy_sunday = _hand_shift("n8", 2026, 11, 8, 10, 60, "pipeline")  # Nov 8 already has a shift
+    session, (state, summary) = _run_cycle(prefs, _cycle_entries(),
+                                           existing=_billed_october() + [busy_sunday])
+
+    shifts = [(a["clock_in"].date().isoformat(), a["clock_in"].strftime("%H:%M"),
+               round((a["clock_out"] - a["clock_in"]).total_seconds() / 3600, 2), a["note"])
+              for a in session.added]
+    assert shifts == [
+        ("2026-11-01", "09:00", 6.0, "FOR 10/23: db work"),
+        ("2026-11-01", "15:00", 2.0, "FOR 10/26: radar"),
+        ("2026-11-07", "09:00", 5.0, "FOR 10/26: radar"),
+        ("2026-11-07", "14:00", 3.0, "FOR 10/27: tiles"),
+        ("2026-11-14", "09:00", 3.0, "FOR 10/27: tiles"),
+    ]
+    # The 1h already on Nov 8 is in this cycle too: 19h fit, Oct 27 is split.
+    assert summary["pushed"] == 5 and summary["hours"] == 19
+    assert summary["backfill_hours"] == 19
+    assert summary["held"][0]["hours"] == 15.0
+    assert state["pushed"]["3"]["partial"]
+    record = state["pushed"]["2"]
+    assert record["matched_by"] == "backfill" and len(record["shift_ids"]) == 2
+    assert record["bucket_day"] == "2026-11-01"
+    assert summary["issues"] == []  # its own new shifts are not "missing"
+
+    # Next run: nothing pushed again, nothing flagged; Gusto now has the shifts.
+    added = [{"id": a["id"], "date": a["clock_in"].date().isoformat(),
+              "minutes": round((a["clock_out"] - a["clock_in"]).total_seconds() / 60),
+              "clock_in": a["clock_in"].isoformat(), "clock_out": a["clock_out"].isoformat(),
+              "notes": [a["note"]]} for a in session.added]
+    existing = _billed_october() + [busy_sunday] + added
+    again, (state2, summary2) = _run_cycle(prefs, _cycle_entries(), state=state, existing=existing)
+    assert again.added == [] and summary2["issues"] == []
+    out = g.compare_hours(_cycle_entries()[:3], PROJECT_ID, added, state2)
+    assert out["toggl_only"] == [] and out["gusto_only"] == []
+
+    # A backfilled shift deleted in Gusto is flagged.
+    _, (_, summary3) = _run_cycle(prefs, _cycle_entries(), state=state2,
+                                  existing=[s for s in existing if s["id"] != added[0]["id"]])
+    assert [i["message"] for i in summary3["issues"]] == [
+        "Fri Oct 23 (db work): Gusto has 0h of its weekend backfill, Toggl has 6h. Not pushed again; fix it in Gusto"]
+
+
+def test_dry_run_marks_backfill_rows(capsys, monkeypatch):
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True}
+    _, (_, summary) = _run_cycle(prefs, _cycle_entries(), dry_run=True)
+    assert g.describe_result(summary).startswith(
+        "Would push 5 shifts (20.00h) for Oct 23–Nov 22 · 20h of it on weekends (closed-month work)")
+    monkeypatch.setattr(g, "run_sync", lambda *a, **k: (None, summary))
+    monkeypatch.setattr(g, "load_state", lambda: {})
+    monkeypatch.setattr("preferences.load_preferences", lambda: prefs)
+    g.main(["dry-run"])
+    out = capsys.readouterr().out
+    assert "2026-11-01  09:00-15:00  6.00h  FOR 10/23: db work  [weekend backfill of Fri Oct 23]" in out
+
+
+def test_backfill_waits_when_no_weekend_day_is_free():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_day_hours": 4}
+    # Thu Nov 5: only Nov 1 (Sun) is a past weekend day of November.
+    _, (_, summary) = _run_cycle(prefs, _cycle_entries()[:2], dry_run=True,
+                                 now=datetime(2026, 11, 5, 10, 0))
+    assert summary["backfill_hours"] == 0
+    assert summary["backfill_waiting_hours"] == 13.0
+    assert "13h waiting for a free weekend day" in g.describe_result(summary)
+
+
+def test_backfill_never_moves_billed_or_open_month_work():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True}
+    entries = [_entry(9, _local(2026, 10, 21, 9), 60, "billed day"),   # before the last bill
+               _entry(4, _local(2026, 11, 2, 9), 60, "pipeline")]      # November is open
+    session, (_, summary) = _run_cycle(prefs, entries)
+    days = sorted(a["clock_in"].date().isoformat() for a in session.added)
+    assert days == ["2026-11-02"]  # Oct 21 is outside the window (billed); Nov 2 on its date
+    assert summary["backfill_hours"] == 0

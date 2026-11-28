@@ -44,7 +44,9 @@ DEFAULT_PREFERENCES = {
     "gusto_sync_enabled": False,  # Push a project's Toggl hours into Gusto contractor shifts weekly
     "gusto_project": "",  # Toggl project whose hours go to Gusto
     "gusto_company_slug": "",  # Gusto company in app.gusto.com/<slug>; set by "Log in to Gusto"
-    "gusto_sync_start_date": "",  # Optional YYYY-MM-DD: earliest day ever pushed (backfill floor)
+    "gusto_sync_start_date": "",
+    "gusto_weekend_backfill": False,  # Put closed-month work (after the last bill) on free weekend days of the open month
+    "gusto_backfill_day_hours": 8,  # Most hours a backfilled weekend day gets  # Optional YYYY-MM-DD: earliest day ever pushed (backfill floor)
     "assume_all_billable": False,  # Count every Toggl entry as billable, ignoring its billable flag (auto-on for plans without billable rates)
     "upwork_reminders_enabled": True,  # Notify Fri 4 PM / Sun 6 PM while Upwork time is waiting
     "upwork_browser": "Google Chrome",  # Browser with the Upwork fill extension; Push to Upwork opens it
@@ -194,6 +196,12 @@ def validate_preferences(prefs):
     # Optional fields: Upwork push
     if 'assume_all_billable' in prefs and not isinstance(prefs['assume_all_billable'], bool):
         errors.append("'assume_all_billable': must be true or false")
+    if 'gusto_weekend_backfill' in prefs and not isinstance(prefs['gusto_weekend_backfill'], bool):
+        errors.append("'gusto_weekend_backfill': must be true or false")
+    if 'gusto_backfill_day_hours' in prefs:
+        value = prefs['gusto_backfill_day_hours']
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 24:
+            errors.append("'gusto_backfill_day_hours': must be between 1 and 24")
     if 'upwork_reminders_enabled' in prefs and not isinstance(prefs['upwork_reminders_enabled'], bool):
         errors.append("'upwork_reminders_enabled': must be true or false")
     if 'upwork_browser' in prefs and not isinstance(prefs['upwork_browser'], str):

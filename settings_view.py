@@ -1208,6 +1208,22 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
         <span>Project</span>
         <select id="set_gusto_project">{gusto_options}</select>
     </div>
+    <label class="br-toggle mcp-toggle">
+        <input type="checkbox" id="set_gusto_weekend_backfill"{' checked' if prefs.get("gusto_weekend_backfill") else ''}>
+        <span>Put closed-month hours on weekends</span>
+    </label>
+    <div class="gusto-row">
+        <span>Up to</span>
+        <input type="number" id="set_gusto_backfill_day_hours" min="1" max="24" step="0.5"
+               value="{_esc(str(prefs.get("gusto_backfill_day_hours") or 8))}" style="width: 64px">
+        <span>hours per weekend day</span>
+    </div>
+    <div class="settings-help">
+        Work after your last bill whose month is already closed in Gusto goes onto
+        free Saturdays and Sundays of the open month, noted &ldquo;FOR 10/27: &hellip;&rdquo;
+        with the day you did it. Days that already have a Gusto shift or Toggl time
+        are skipped. Off: those hours go on their real dates.
+    </div>
     <div class="gusto-status">{gusto_login_line} &middot; {_esc(gusto_status["meta"])}</div>
     <div class="gusto-status">{_esc(gusto_status["next_deadline"])}</div>
     <div class="gusto-status">{_esc(gusto_status["pushed_line"])}</div>
@@ -1680,6 +1696,8 @@ def generate_settings_js():
         return {
             gusto_sync_enabled: settingsReadBool('set_gusto_sync_enabled'),
             gusto_project: (document.getElementById('set_gusto_project') || {}).value || '',
+            gusto_weekend_backfill: settingsReadBool('set_gusto_weekend_backfill'),
+            gusto_backfill_day_hours: parseFloat((document.getElementById('set_gusto_backfill_day_hours') || {}).value) || 8,
             upwork_reminders_enabled: settingsReadBool('set_upwork_reminders_enabled'),
             assume_all_billable: settingsReadBool('set_assume_all_billable'),
             upwork_browser: (document.getElementById('set_upwork_browser') || {}).value || '',

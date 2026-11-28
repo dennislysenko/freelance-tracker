@@ -426,10 +426,12 @@ class FreelanceTrackerApp(rumps.App):
         now = datetime.now()
         first_day_pref = prefs.get('gusto_sync_start_date') or ''
         first_day = datetime.strptime(first_day_pref, "%Y-%m-%d").date() if first_day_pref else None
+        cycle = gusto_sync.billing_cycle(prefs)
+        cycle_start = cycle[0] if cycle else None
         if manual:
-            window = gusto_sync.manual_window(now, state, first_day)
+            window = gusto_sync.manual_window(now, state, first_day, cycle_start)
         elif deadline:
-            window = gusto_sync.deadline_window(now, state, first_day)
+            window = gusto_sync.deadline_window(now, state, first_day, cycle_start)
         else:
             window = None
         month_end = gusto_sync.month_end_push_kind(now.date()) if deadline else None

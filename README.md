@@ -254,6 +254,17 @@ project's monthly row shows when the cap was reached ("cap reached Wed Nov 25,
 dashboard always shows how many hours are in Gusto for the month, as of the
 last push ("Gusto: 14.5h of 30h pushed for Nov · as of Mon Nov 16, 9:00 AM").
 
+If the project has a **Last billed** date, the cap covers the billing cycle
+instead of each calendar month: everything since the day after your last bill
+counts against one cap, the same window the dashboard paces.
+
+**Put closed-month hours on weekends** (Settings → Integrations → Gusto, off by
+default) is for when a month is already closed in Gusto but you still have
+unbilled hours from it. Instead of their real dates, those hours go onto free
+Saturdays and Sundays of the open month, up to the hours per day you set, each
+shift noted with the day you did the work ("FOR 10/27: …"). The dry run marks
+those rows `[weekend backfill of Tue Oct 27]`.
+
 The app only ever adds shifts; it never edits or deletes anything in Gusto. It
 uses Gusto's web app in a visible Chrome window (Gusto has no API contractors
 can use), so a Gusto change can break it; the sync then fails with an error

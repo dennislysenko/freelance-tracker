@@ -41,6 +41,8 @@ _SETTINGS_KEYS = (
     "upwork_reminders_enabled",
     "upwork_browser",
     "assume_all_billable",
+    "gusto_weekend_backfill",
+    "gusto_backfill_day_hours",
 )
 
 
@@ -235,8 +237,10 @@ def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
             value = payload[key]
             if key in ("mcp_enabled", "mcp_anonymize", "mcp_write_enabled",
                        "gusto_sync_enabled", "upwork_reminders_enabled",
-                       "assume_all_billable"):
+                       "assume_all_billable", "gusto_weekend_backfill"):
                 value = bool(value)
+            elif key == "gusto_backfill_day_hours":
+                value = _safe_float(value) or 8
             elif key in ("gusto_project", "gusto_sync_start_date"):
                 value = str(value or "").strip()
             elif key == "upwork_browser":
