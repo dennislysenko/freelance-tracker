@@ -43,7 +43,17 @@ echo "Done."
 echo ""
 
 echo "Updating dependencies..."
-"$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+VENV_DIR="$INSTALL_DIR/venv"
+# Rebuild the venv if its Python is gone (e.g. removed by a Homebrew upgrade).
+if [ ! -d "$VENV_DIR" ] || ! "$VENV_DIR/bin/python3" -c '' >/dev/null 2>&1; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required but not found. Install it with: brew install python"
+    exit 1
+  fi
+  echo "Python environment is missing or broken; rebuilding it..."
+  python3 -m venv --clear "$VENV_DIR"
+fi
+"$VENV_DIR/bin/python3" -m pip install -q -r "$INSTALL_DIR/requirements.txt"
 echo "Done."
 echo ""
 

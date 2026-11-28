@@ -43,8 +43,16 @@ fi
 
 # 3. Venv + deps
 echo "→ Setting up Python environment..."
-python3 -m venv "$INSTALL_DIR/venv"
-"$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+VENV_DIR="$INSTALL_DIR/venv"
+# A venv points at the Python that created it. If that Python is gone (e.g. a
+# Homebrew upgrade removed it), reusing the venv fails, so rebuild it from scratch.
+if [ -d "$VENV_DIR" ] && ! "$VENV_DIR/bin/python3" -c '' >/dev/null 2>&1; then
+  echo "  Existing environment's Python is missing; rebuilding it..."
+  python3 -m venv --clear "$VENV_DIR"
+else
+  python3 -m venv "$VENV_DIR"
+fi
+"$VENV_DIR/bin/python3" -m pip install -q -r "$INSTALL_DIR/requirements.txt"
 echo "✓ Dependencies installed"
 
 # 4. Credentials (skip if .env already configured)
