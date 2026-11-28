@@ -28,8 +28,10 @@ Gusto through injectable providers.
 
 from __future__ import annotations
 
+import calendar
 import fcntl
 import json
+import re
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -51,6 +53,10 @@ DEADLINE_PUSH_HOUR = 13
 DEADLINE_RETRY = timedelta(minutes=20)
 LOOKBACK_DAYS = 35  # how far back late additions and edits are noticed
 DEFAULT_NOTE = "Logged from Toggl"
+# A shift entered by hand on another day for an entry's hours, noted
+# "FOR 10/2: <the entry's note>" (the 10/2 work, logged on, say, 10/18).
+OVERFLOW_NOTE = re.compile(r"^\s*FOR\s+(\d{1,2})/(\d{1,2})\s*:\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
+OVERFLOW_MAX_DAYS = 92  # how long after the work date such a shift may be
 ENTRY_TOLERANCE = timedelta(minutes=1)  # Gusto works in whole minutes
 
 
@@ -443,15 +449,99 @@ def _same_shift(shift, start, stop, note=None):
     return abs(clock_in - start) <= ENTRY_TOLERANCE and abs(clock_out - stop) <= ENTRY_TOLERANCE
 
 
+def _shift_day(shift):
+    """The local date a Gusto shift is on, or None."""
+    try:
+        return date.fromisoformat(str(shift.get("date"))[:10])
+    except (TypeError, ValueError):
+        try:
+            return _parse(shift["clock_in"]).date()
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
+def _shift_minutes(shift):
+    if shift.get("minutes") is not None:
+        try:
+            return int(shift["minutes"])
+        except (TypeError, ValueError):
+            pass
+    try:
+        return round((_parse(shift["clock_out"]) - _parse(shift["clock_in"])).total_seconds() / 60)
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def _norm_note(text):
+    return " ".join(str(text or "").split()).casefold()
+
+
+def overflow_target(note, shift_day):
+    """(work date, original note) named by a hand-entered overflow note.
+
+    "FOR 10/2: design review" on a 10/18 shift -> (Oct 2, "design review").
+    The year is the shift's own, or the one before when the work date would
+    otherwise fall after the shift. None for any other note.
+    """
+    match = OVERFLOW_NOTE.match(note or "")
+    if not match or shift_day is None:
+        return None
+    month, day = int(match.group(1)), int(match.group(2))
+    for year in (shift_day.year, shift_day.year - 1):
+        try:
+            work = date(year, month, day)
+        except ValueError:
+            continue
+        if 0 <= (shift_day - work).days <= OVERFLOW_MAX_DAYS:
+            return work, match.group(3)
+    return None
+
+
+def _hand_entered_cover(shifts, claimed, entry_day, note):
+    """Gusto shifts the user entered by hand for this entry, or None.
+
+    Times typed by hand rarely match Toggl to the minute, so the note decides:
+    a shift on the entry's day with the entry's note, or shifts on any later
+    day noted "FOR M/D: <note>" for this entry's day (an entry may be spread
+    over several). Returns (shifts, "note" | "overflow").
+    """
+    wanted = _norm_note(note)
+    same_day = next((s for s in shifts
+                     if str(s.get("id")) not in claimed and _shift_day(s) == entry_day
+                     and any(_norm_note(n) == wanted for n in s.get("notes") or [])), None)
+    if same_day is not None:
+        return [same_day], "note"
+    overflow = []
+    for s in shifts:
+        if str(s.get("id")) in claimed:
+            continue
+        for n in s.get("notes") or []:
+            target = overflow_target(n, _shift_day(s))
+            if target and target[0] == entry_day and _norm_note(target[1]) == wanted:
+                overflow.append(s)
+                break
+    return (overflow, "overflow") if overflow else None
+
+
+def is_adopted(item):
+    """A planned item Gusto already has: recorded in the ledger, never added."""
+    return bool(item.get("existing_shift_id") or item.get("covered"))
+
+
 def plan_pushes(entries, project_id, state, start, end, existing_shifts=()):
     """Entries that should become Gusto shifts, oldest first.
 
     An entry whose start and end already match a shift in Gusto carries that
     shift's id as `existing_shift_id`: the caller records it in the ledger
     (so later Toggl edits are still flagged) instead of adding it again.
+    So does an entry the user already entered in Gusto by hand (matched by
+    its note, see `_hand_entered_cover`); it also carries `covered` and the
+    shifts' ids and minutes. Entries sharing a day and note share the
+    hand-entered shifts: once those are claimed, the rest count as covered.
     """
     pushed = state.get("pushed", {})
     claimed = claimed_shift_ids(state)
+    covered_keys = set()
     plan = []
     for entry in entries:
         if str(entry.get("project_id")) != str(project_id):
@@ -477,9 +567,7 @@ def plan_pushes(entries, project_id, state, start, end, existing_shifts=()):
         # overlapping entries must not both claim one shift.
         match = next((s for s in existing_shifts
                       if str(s.get("id")) not in claimed and _same_shift(s, entry_start, entry_stop, note)), None)
-        if match:
-            claimed.add(str(match.get("id")))
-        plan.append({
+        item = {
             "existing_shift_id": match.get("id") if match else None,
             "toggl_id": str(entry.get("id")),
             "day": entry_start.date().isoformat(),
@@ -487,7 +575,24 @@ def plan_pushes(entries, project_id, state, start, end, existing_shifts=()):
             "stop": entry_stop,
             "hours": (entry_stop - entry_start).total_seconds() / 3600,
             "note": note,
-        })
+        }
+        if match:
+            claimed.add(str(match.get("id")))
+        else:
+            key = (entry_start.date(), _norm_note(note))
+            cover = _hand_entered_cover(existing_shifts, claimed, entry_start.date(), note)
+            if cover:
+                found, kind = cover
+                claimed.update(str(s.get("id")) for s in found)
+                covered_keys.add(key)
+                item.update(existing_shift_id=found[0].get("id"), covered=kind,
+                            existing_shift_ids=[str(s.get("id")) for s in found],
+                            existing_shift_days={str(s.get("id")): (_shift_day(s) or entry_start.date()).isoformat()
+                                                 for s in found},
+                            covered_minutes=sum(_shift_minutes(s) for s in found))
+            elif key in covered_keys:
+                item.update(covered="shared", existing_shift_ids=[], covered_minutes=0)
+        plan.append(item)
     plan.sort(key=lambda item: item["start"])
     return plan
 
@@ -499,7 +604,77 @@ def claimed_shift_ids(state):
         for rec in (record, record.get("rest") or {}):
             if rec.get("shift_id"):
                 ids.add(str(rec["shift_id"]))
+            ids.update(str(i) for i in rec.get("shift_ids") or [])
     return ids
+
+
+def covered_mismatches(plan, entries=(), project_id=None, state=None, shifts=None,
+                       start=None, end=None):
+    """Issues for hand-entered Gusto shifts whose length differs from Toggl.
+
+    Such entries are never pushed (the user's shifts stand), so a difference
+    is reported for the user to fix in Gusto rather than silently kept. It is
+    re-checked every run against Gusto's current shifts for entries already
+    in the ledger (`matched_by`), so the flag stays until the lengths agree,
+    plus this run's newly matched entries in `plan` (all of them on a dry run).
+    """
+    groups = {}
+
+    def row_for(day, note):
+        return groups.setdefault((day, _norm_note(note)),
+                                 {"day": day, "note": note, "toggl": 0.0, "gusto": 0, "ids": set(),
+                                  "unknown": False})
+
+    by_id = {str(s.get("id")): s for s in shifts or []}
+    # The months this run listed: a shift dated inside them that Gusto no
+    # longer returns was deleted (0h); one dated outside is just not listed.
+    listed = None
+    if start is not None and end is not None:
+        listed = (start.replace(day=1), end.replace(day=calendar.monthrange(end.year, end.month)[1]))
+    ledger = (state or {}).get("pushed") or {}
+    current = {str(e.get("id")): e for e in entries if str(e.get("project_id")) == str(project_id)}
+    for toggl_id, record in ledger.items():
+        if not record.get("matched_by"):
+            continue
+        day = record.get("day")
+        entry = current.get(toggl_id)
+        if not day or entry is None or start is None or not (start <= date.fromisoformat(day) <= end):
+            continue
+        bounds = entry_bounds(entry)
+        if bounds is None or not is_billable(entry):
+            continue
+        row = row_for(day, (entry.get("description") or "").strip() or DEFAULT_NOTE)
+        row["toggl"] += (bounds[1] - bounds[0]).total_seconds() / 60
+        shift_days = record.get("shift_days") or {}
+        for shift_id in record.get("shift_ids") or []:
+            if str(shift_id) not in by_id:
+                try:
+                    shift_day = date.fromisoformat(shift_days[str(shift_id)])
+                except (KeyError, TypeError, ValueError):
+                    shift_day = None
+                if shift_day is None or listed is None or not (listed[0] <= shift_day <= listed[1]):
+                    row["unknown"] = True  # outside this run's listing: cannot tell
+            elif str(shift_id) not in row["ids"]:
+                row["ids"].add(str(shift_id))
+                row["gusto"] += _shift_minutes(by_id[str(shift_id)])
+    for item in plan:
+        if not item.get("covered") or ledger.get(item["toggl_id"], {}).get("matched_by"):
+            continue
+        row = row_for(item["day"], item["note"])
+        row["toggl"] += item["hours"] * 60
+        row["gusto"] += item.get("covered_minutes") or 0
+    issues = []
+    for row in groups.values():
+        if row["unknown"]:
+            continue
+        if abs(row["toggl"] - row["gusto"]) > 1:
+            label = date.fromisoformat(row["day"]).strftime("%a %b %-d")
+            issues.append({
+                "kind": "hand_entered_mismatch", "day": row["day"],
+                "message": (f"{label} ({row['note']}): Gusto has {row['gusto'] / 60:g}h entered by hand, "
+                            f"Toggl has {round(row['toggl'] / 60, 2):g}h. Not pushed; fix it in Gusto if needed"),
+            })
+    return issues
 
 
 def _remainder_item(entry, record, start, end):
@@ -574,7 +749,19 @@ def pushed_hours_by_month(state):
     return totals
 
 
-def apply_cap(plan, state, cap, allow_surplus=False):
+def gusto_hours_by_month(shifts):
+    """Hours of every Gusto shift (pushed by the app or entered by hand) per "YYYY-MM"."""
+    totals = {}
+    for shift in shifts or []:
+        day = _shift_day(shift)
+        if day is None:
+            continue
+        month = day.isoformat()[:7]
+        totals[month] = totals.get(month, 0.0) + _shift_minutes(shift) / 60
+    return totals
+
+
+def apply_cap(plan, state, cap, allow_surplus=False, shifts=None):
     """Split a plan into (to_push, held) so no month goes over `cap` hours.
 
     Each month fills in date order: hours already in Gusto count first, then
@@ -586,16 +773,27 @@ def apply_cap(plan, state, cap, allow_surplus=False):
     user's explicit "push surplus") nothing is held; entries past the cap are
     pushed whole and marked `over_cap`. Held entries carry `room`: the hours
     still free under the cap.
+
+    `shifts` are all of Gusto's shifts for the months the plan touches. A
+    month counts as used whichever is more: what the ledger says the app put
+    there, or what Gusto actually has, so hours entered by hand also fill
+    the cap and are never topped up past it.
     """
     if cap is None:
         return list(plan), []
     used = pushed_hours_by_month(state)
+    for item in plan:
+        if is_adopted(item):
+            month = item["day"][:7]
+            used[month] = used.get(month, 0.0) + item["hours"]
+    if shifts is not None:
+        for month, hours in gusto_hours_by_month(shifts).items():
+            used[month] = max(used.get(month, 0.0), hours)
     full = set()
     to_push, held = [], []
     for item in plan:
         month = item["day"][:7]
-        if item.get("existing_shift_id"):
-            used[month] = used.get(month, 0.0) + item["hours"]
+        if is_adopted(item):
             to_push.append(item)
             continue
         if month not in full and used.get(month, 0.0) + item["hours"] <= cap + 1e-6:
@@ -706,6 +904,11 @@ def compare_hours(entries, project_id, shifts, state=None):
             continue
         toggl_hours += hours
         record = pushed.get(str(entry.get("id")))
+        if record and record.get("matched_by"):
+            # Entered in Gusto by hand and adopted: its shifts, whatever their times.
+            ids = {str(i) for i in record.get("shift_ids") or []}
+            unmatched = [s for s in unmatched if str(s.get("id")) not in ids]
+            continue
         by_ledger = _ledger_match(entry_start, entry_stop, record, unmatched) if record else None
         if by_ledger is not None:
             found, held = by_ledger
@@ -725,6 +928,13 @@ def compare_hours(entries, project_id, shifts, state=None):
         match = next((s for s in unmatched if _same_shift(s, entry_start, entry_stop, note)), None)
         if match is not None:
             unmatched.remove(match)
+            continue
+        cover = _hand_entered_cover(unmatched, set(), entry_start.date(), note)
+        # Entered by hand: matched by note, but only when the length agrees,
+        # so a short or long shift still shows up on both sides.
+        if cover and abs(sum(_shift_minutes(s) for s in cover[0]) - hours * 60) <= 1:
+            ids = {str(s.get("id")) for s in cover[0]}
+            unmatched = [s for s in unmatched if str(s.get("id")) not in ids]
             continue
         toggl_only.append({
             "toggl_id": str(entry.get("id")),
@@ -887,9 +1097,12 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
         with session_factory(company_slug) as session:
             tracker_id = session.tracker_id()
             timezone = session.browser_timezone()
-            existing = session.list_shifts(tracker_id, start, end)
+            # Whole months, so the cap sees every hour Gusto has in them.
+            list_start = start.replace(day=1)
+            list_end = end.replace(day=calendar.monthrange(end.year, end.month)[1])
+            existing = session.list_shifts(tracker_id, list_start, list_end)
             plan = plan_pushes(entries, project_id, state, start, end, existing)
-            plan, held = apply_cap(plan, state, summary["cap"], allow_surplus)
+            plan, held = apply_cap(plan, state, summary["cap"], allow_surplus, shifts=existing)
             summary["held"] = held_by_month(held)
             summary["over_cap_hours"] = round(
                 sum(item["hours"] for item in plan if item.get("over_cap")), 2)
@@ -900,9 +1113,9 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
             ]
             if not dry_run:
                 for item in plan:
-                    adopted = item["existing_shift_id"] is not None
+                    adopted = is_adopted(item)
                     try:
-                        shift_id = item["existing_shift_id"] or session.add_shift(
+                        shift_id = item.get("existing_shift_id") if adopted else session.add_shift(
                             tracker_id, item["start"], item["stop"], item["note"], timezone
                         )
                     except gusto_client.GustoLoginRequired:
@@ -939,6 +1152,10 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
                             record["partial"] = True
                             record["toggl_stop"] = item["toggl_stop"].isoformat(timespec="seconds")
                         state["pushed"][item["toggl_id"]] = record
+                    if item.get("covered"):
+                        state["pushed"][item["toggl_id"]]["matched_by"] = item["covered"]
+                        state["pushed"][item["toggl_id"]]["shift_ids"] = item.get("existing_shift_ids") or []
+                        state["pushed"][item["toggl_id"]]["shift_days"] = item.get("existing_shift_days") or {}
                     if adopted:
                         state["pushed"][item["toggl_id"]]["adopted"] = True
                         summary["adopted"] += 1
@@ -951,7 +1168,8 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
     except Exception as exc:
         return fail(f"Gusto sync failed: {exc}")
 
-    summary["issues"] = drift + failures
+    summary["issues"] = drift + covered_mismatches(
+        plan, entries, project_id, state, existing, start, end) + failures
     if not dry_run:
         state["issues"] = summary["issues"]
         state["synced_through"] = max(end.isoformat(), state.get("synced_through") or "")
@@ -1091,7 +1309,8 @@ def main(argv=None):
     else:
         _, summary = run_locked(load_preferences(), window=window)
     for item in summary["planned"]:
-        tag = "  (already in Gusto)" if item.get("existing_shift_id") else ""
+        tag = ("  (already in Gusto, entered by hand)" if item.get("covered")
+               else "  (already in Gusto)" if item.get("existing_shift_id") else "")
         print(f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
               f"{item['hours']:.2f}h  {item['note']}{tag}")
     for issue in summary["issues"]:

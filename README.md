@@ -238,6 +238,12 @@ shift on its real date, with the description as the note.
 Only billable entries are pushed; an entry marked non-billable after it was
 pushed is flagged for you to fix in Gusto.
 
+Hours you already entered in Gusto by hand are never pushed again. The app
+matches them by note: a shift on the same day with the entry's description, or
+an overflow shift on another day noted `FOR 10/2: <description>` for the 10/2
+work. Hand-entered hours also count toward the monthly cap. If a hand-entered
+shift's length differs from Toggl, the push tells you instead of adding more.
+
 If the project has a monthly hour cap (say 30h), the app never pushes past it.
 A Push to Gusto click includes today's finished entries, and the entry that
 crosses the cap is split: the part up to the cap goes to Gusto, the rest is

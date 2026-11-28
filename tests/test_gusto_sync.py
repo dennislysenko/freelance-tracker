@@ -744,3 +744,157 @@ def test_compare_matches_by_recorded_shift_id_even_if_the_note_differs():
               "clock_in": start.isoformat(), "clock_out": (start + timedelta(minutes=30)).isoformat()}]
     out = g.compare_hours(entries, PROJECT_ID, gusto, state)
     assert out["toggl_only"] == [] and out["gusto_only"] == [] and out["difference_hours"] == 0
+
+
+# --- shifts entered in Gusto by hand -------------------------------------------
+
+
+def _hand_shift(shift_id, y, m, d, hour, minutes, note):
+    clock_in = _local(y, m, d, hour)
+    return {"id": shift_id, "date": clock_in.date().isoformat(), "minutes": minutes,
+            "clock_in": clock_in.isoformat(), "clock_out": (clock_in + timedelta(minutes=minutes)).isoformat(),
+            "notes": [note]}
+
+
+def test_overflow_note_names_the_work_date():
+    assert g.overflow_target("FOR 10/2: design review", date(2026, 10, 18)) == (date(2026, 10, 2), "design review")
+    assert g.overflow_target("for 10/28:design review ", date(2026, 11, 7)) == (date(2026, 10, 28), "design review")
+    # A December work date on a January shift is last year's.
+    assert g.overflow_target("FOR 12/30: x", date(2027, 1, 4)) == (date(2026, 12, 30), "x")
+    assert g.overflow_target("design review", date(2026, 10, 18)) is None
+    assert g.overflow_target("FOR 13/40: x", date(2026, 10, 18)) is None
+    # Too long after the work date to be its overflow.
+    assert g.overflow_target("FOR 1/2: x", date(2026, 10, 18)) is None
+
+
+def test_hand_entered_shift_on_the_same_day_is_not_pushed_again():
+    # Typed by hand at 10:00-12:00; Toggl has 09:10-11:10 with the same note.
+    entries = [_entry(1, _local(2026, 10, 7, 9, 10), 120, "design review")]
+    session = FakeSession(existing=[_hand_shift("h1", 2026, 10, 7, 10, 120, "design review")])
+    session, (state, summary) = _run(entries, session=session)
+
+    assert session.added == []
+    assert summary["adopted"] == 1 and summary["issues"] == []
+    record = state["pushed"]["1"]
+    assert record["matched_by"] == "note" and record["shift_ids"] == ["h1"]
+
+    # The next run neither pushes it nor reuses the shift for anything else.
+    session2, (_, summary2) = _run(entries, state=state, session=FakeSession(existing=session.existing))
+    assert session2.added == [] and summary2["planned"] == []
+
+
+def test_overflow_shifts_on_other_days_cover_the_entry():
+    # 3h of Oct 6 work entered by hand on the Oct 10 and 11 weekend.
+    entries = [_entry(1, _local(2026, 10, 6, 9), 120, "design review"),
+               _entry(2, _local(2026, 10, 6, 14), 60, "design review")]
+    shifts = [_hand_shift("w1", 2026, 10, 10, 9, 120, "FOR 10/6: design review"),
+              _hand_shift("w2", 2026, 10, 11, 9, 60, "FOR 10/6: design review")]
+    session, (state, summary) = _run(entries, session=FakeSession(existing=shifts))
+
+    assert session.added == []
+    assert summary["issues"] == []
+    assert {state["pushed"][k]["matched_by"] for k in ("1", "2")} == {"overflow", "shared"}
+    assert sorted(state["pushed"]["1"]["shift_ids"]) == ["w1", "w2"]
+
+    out = g.compare_hours(entries, PROJECT_ID, shifts, state)
+    assert out["toggl_only"] == [] and out["gusto_only"] == []
+    # Without the ledger too: the note and the total length agree.
+    plain = g.compare_hours(entries[:1], PROJECT_ID, shifts[:1])
+    assert plain["toggl_only"] == [] and plain["gusto_only"] == []
+
+
+def test_hand_entered_shift_of_a_different_length_is_reported_not_pushed():
+    entries = [_entry(1, _local(2026, 10, 7, 9), 180, "design review")]
+    shifts = [_hand_shift("h1", 2026, 10, 7, 9, 120, "design review")]
+    session, (_, summary) = _run(entries, session=FakeSession(existing=shifts))
+
+    assert session.added == []
+    assert [i["kind"] for i in summary["issues"]] == ["hand_entered_mismatch"]
+    assert "Gusto has 2h entered by hand, Toggl has 3h" in summary["issues"][0]["message"]
+    # The comparison keeps showing both sides until it is fixed in Gusto.
+    plain = g.compare_hours(entries, PROJECT_ID, shifts)
+    assert len(plain["toggl_only"]) == 1 and len(plain["gusto_only"]) == 1
+
+
+def test_cap_counts_hours_entered_in_gusto_by_hand():
+    # Gusto already has 3h this month that the app never pushed; the cap is 4h.
+    shifts = [_hand_shift("h1", 2026, 10, 1, 9, 180, "kickoff")]
+    entries = [_entry(2, _local(2026, 10, 7, 9), 120, "b")]
+    session, (state, summary) = _run_capped(entries, {"pushed": {}}, session=FakeSession(existing=shifts))
+
+    assert [round((a["clock_out"] - a["clock_in"]).total_seconds() / 60) for a in session.added] == [60]
+    assert state["pushed"]["2"]["partial"]
+    assert summary["held"] == [{"month": "2026-10", "hours": 1.0, "entries": 1, "room": 0.0}]
+
+
+def test_month_already_full_in_gusto_pushes_nothing():
+    shifts = [_hand_shift("h1", 2026, 10, 1, 9, 240, "kickoff")]
+    entries = [_entry(2, _local(2026, 10, 7, 9), 60, "b")]
+    session, (_, summary) = _run_capped(entries, {"pushed": {}}, session=FakeSession(existing=shifts))
+    assert session.added == []
+    assert summary["held"][0]["hours"] == 1.0
+
+
+def test_run_lists_whole_months_of_gusto_shifts_for_the_cap():
+    class RecordingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.ranges = []
+
+        def list_shifts(self, tracker_id, start, end):
+            self.ranges.append((start, end))
+            return super().list_shifts(tracker_id, start, end)
+
+    session = RecordingSession()
+    _run([], session=session, now=datetime(2026, 11, 2, 9, 30),
+         state={"pushed": {}, "first_day": "2026-10-01"})
+    # Window Oct 1 - Nov 1 (lookback), listed as Oct 1 - Nov 30.
+    assert session.ranges[0] == (date(2026, 10, 1), date(2026, 11, 30))
+
+
+def test_hand_entered_mismatch_stays_flagged_until_fixed_in_gusto():
+    entries = [_entry(1, _local(2026, 10, 7, 9), 180, "design review")]
+    short = [_hand_shift("h1", 2026, 10, 7, 9, 120, "design review")]
+    _, (state, first) = _run(entries, session=FakeSession(existing=short))
+    assert [i["kind"] for i in first["issues"]] == ["hand_entered_mismatch"]
+
+    # Next run: already in the ledger, still too short in Gusto -> still flagged.
+    session, (state, second) = _run(entries, state=state, session=FakeSession(existing=short))
+    assert session.added == []
+    assert [i["kind"] for i in second["issues"]] == ["hand_entered_mismatch"]
+    assert state["issues"] == second["issues"]
+
+    # Fixed in Gusto by hand -> the flag clears.
+    fixed = [_hand_shift("h1", 2026, 10, 7, 9, 180, "design review")]
+    _, (state, third) = _run(entries, state=state, session=FakeSession(existing=fixed))
+    assert third["issues"] == [] and state["issues"] == []
+
+
+def test_overflow_mismatch_counts_every_shift_of_the_entry():
+    entries = [_entry(1, _local(2026, 10, 6, 9), 180, "design review")]
+    shifts = [_hand_shift("w1", 2026, 10, 10, 9, 120, "FOR 10/6: design review"),
+              _hand_shift("w2", 2026, 10, 11, 9, 60, "FOR 10/6: design review")]
+    _, (state, summary) = _run(entries, session=FakeSession(existing=shifts))
+    assert summary["issues"] == []
+    _, (_, again) = _run(entries, state=state, session=FakeSession(existing=shifts))
+    assert again["issues"] == []
+    # One of the two deleted in Gusto (its month was listed): 2h left for 3h of work.
+    _, (_, after) = _run(entries, state=state, session=FakeSession(existing=shifts[:1]))
+    assert [i["kind"] for i in after["issues"]] == ["hand_entered_mismatch"]
+    assert "Gusto has 2h entered by hand, Toggl has 3h" in after["issues"][0]["message"]
+
+    # A shift dated in a month this run did not list is not assumed deleted.
+    state["pushed"]["1"]["shift_days"]["w2"] = "2026-12-05"
+    _, (_, unlisted) = _run(entries, state=state, session=FakeSession(existing=shifts[:1]))
+    assert unlisted["issues"] == []
+
+
+def test_dry_run_reports_hand_entered_mismatch_without_writing():
+    entries = [_entry(1, _local(2026, 10, 7, 9), 180, "design review")]
+    session = FakeSession(existing=[_hand_shift("h1", 2026, 10, 7, 9, 120, "design review")])
+    _, summary = g.run_sync(PREFS, {"pushed": {}}, now=datetime(2026, 10, 12, 9, 30), dry_run=True,
+                            session_factory=_factory(session),
+                            entries_provider=lambda start, end: entries,
+                            projects_provider=lambda: {PROJECT_ID: {"name": "Acme"}})
+    assert [i["kind"] for i in summary["issues"]] == ["hand_entered_mismatch"]
+    assert session.added == []
