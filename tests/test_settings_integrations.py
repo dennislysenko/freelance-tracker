@@ -169,3 +169,31 @@ class TestGustoCell(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertIs(saved["gusto_sync_enabled"], True)
         self.assertEqual(saved["gusto_project"], "Acme")
+
+
+def test_settings_script_is_valid_javascript(tmp_path):
+    """One stray newline in a JS string breaks every button on the Settings page."""
+    import shutil
+    import subprocess
+
+    import pytest
+    import settings_view
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = tmp_path / "settings.js"
+    script.write_text(settings_view.generate_settings_js())
+    result = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_gusto_preview_button_is_wired():
+    import settings_view
+    from preferences import DEFAULT_PREFERENCES
+
+    html = settings_view._render_panel_integrations(
+        {**DEFAULT_PREFERENCES, "gusto_sync_enabled": True, "gusto_project": "Acme"}, {})
+    assert 'onclick="settingsGustoPreview()"' in html and 'id="gustoPreviewResult"' in html
+    js = settings_view.generate_settings_js()
+    assert "postAction('settings:gusto_preview')" in js and "reply.type === 'gusto_preview'" in js

@@ -271,6 +271,9 @@ at, then shows every shift in date order, backfill ones tagged
 `[backfill of Tue Oct 27]`, along with every entry that is held back or still
 waiting.
 
+**Preview next push**, in the same Gusto settings, shows exactly what the next
+push would add, hold back or leave waiting, without writing anything to Gusto.
+
 **Keep entries whole** (same place, off by default) stops the app cutting an
 entry in two: the entry that would cross the cap is held back whole, so the
 month ends a little under the cap.

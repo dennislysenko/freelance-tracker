@@ -64,7 +64,7 @@ Current API usage per operation:
 
 **Upwork push:** 0 Toggl calls for the dashboard line, badge, reminders and `get_upwork_push` (day cache); opening the diary to fill entries costs 1 fresh call, memoised 5 minutes for the extension's requests. The app never calls Upwork; the extension (`upwork_extension/`) only fills the form and never clicks Save.
 
-**Gusto push:** 1 Toggl call per run (fetched fresh via `fetch_entries_fresh`, never the day cache, so payroll is never under-reported).
+**Gusto push:** 1 Toggl call per run, and per Settings "Preview next push" (a dry run) (fetched fresh via `fetch_entries_fresh`, never the day cache, so payroll is never under-reported).
 
 **Gusto rule:** `gusto_client.py` must only ever drive a **visible** Chrome window (never headless) and never try to get past Gusto's Cloudflare check; never enter passwords or approve passkeys; never save Gusto request headers/cookies to disk. Tests must use fake sessions, never real Gusto. Don't submit test shifts: the only real writes are the user's own Toggl hours. When Gusto's API changes, use the `gusto-recapture` skill.
 

@@ -299,6 +299,9 @@ def generate_settings_css():
     .intg-detail.active { display: block; }
 
     .mcp-toggle { display: flex; margin: 8px 0; }
+    .gusto-preview { margin: 8px 0; padding: 8px; border-radius: 8px; background: rgba(255,255,255,0.04);
+        font: 10px/1.45 ui-monospace, Menlo, monospace; color: #c9d1d9; white-space: pre; overflow-x: auto;
+        max-height: 260px; overflow-y: auto; -webkit-user-select: text; cursor: text; }
     .gusto-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 12px; }
     .gusto-row select { flex: 1; }
     .gusto-status { font-size: 11px; color: #8b949e; margin: 4px 0; line-height: 1.5; }
@@ -1240,8 +1243,16 @@ def _render_panel_integrations(prefs, integrations, active_integration=None):
     <div class="mcp-actions">
         <button class="settings-btn" type="button" id="gustoLoginBtn"
                 onclick="settingsGustoLogin()">Log in to Gusto</button>
+        <button class="settings-btn" type="button" id="gustoPreviewBtn"
+                onclick="settingsGustoPreview()">Preview next push</button>
     </div>
     <div class="settings-help" id="gustoLoginResult"></div>
+    <div class="settings-help" id="gustoPreviewNote">
+        Preview shows every shift the next Push to Gusto would add, and what it would
+        hold back. It reads Gusto in its window and writes nothing. It uses your saved
+        settings, so save changes first.
+    </div>
+    <pre class="gusto-preview" id="gustoPreviewResult" style="display:none"></pre>
     <div class="settings-help">
         Gusto opens in its own Chrome window. Log in with your passkey there; the
         window stays open afterwards so you can check or fix anything by hand.
@@ -1671,6 +1682,24 @@ def generate_settings_js():
         postAction('settings:gusto_login');
     }
 
+    function settingsGustoPreview() {
+        var btn = document.getElementById('gustoPreviewBtn');
+        var out = document.getElementById('gustoPreviewResult');
+        if (btn) { btn.disabled = true; btn.textContent = 'Checking Gusto\u2026'; }
+        if (out) { out.style.display = 'block'; out.style.color = ''; out.textContent = 'Reading Toggl and Gusto. If Gusto asks you to log in, approve your passkey in its window.'; }
+        postAction('settings:gusto_preview');
+    }
+
+    function onGustoPreviewResult(reply) {
+        var btn = document.getElementById('gustoPreviewBtn');
+        var out = document.getElementById('gustoPreviewResult');
+        if (btn) { btn.disabled = false; btn.textContent = 'Preview next push'; }
+        if (!out) return;
+        out.style.display = 'block';
+        out.textContent = reply.ok ? (reply.lines || []).join('\\n') : (reply.error || 'Preview failed');
+        out.style.color = reply.ok ? '' : '#f85149';
+    }
+
     function onGustoLoginResult(reply) {
         var btn = document.getElementById('gustoLoginBtn');
         var out = document.getElementById('gustoLoginResult');
@@ -1957,6 +1986,10 @@ def generate_settings_js():
         }
         if (reply.type === 'gusto_login') {
             onGustoLoginResult(reply);
+            return;
+        }
+        if (reply.type === 'gusto_preview') {
+            onGustoPreviewResult(reply);
             return;
         }
         if (reply.ok) {

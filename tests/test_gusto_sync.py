@@ -1150,3 +1150,13 @@ def test_backfill_uses_unworked_days_after_the_push_window():
     assert summary["backfill_days"]["worked"]["2026-11-24"] == "Toggl time"   # after the window
     assert summary["backfill_days"]["worked"]["2026-11-21"] == "Gusto shift"
     assert all(item["day"] != "2026-11-24" for item in summary["planned"])  # ...and not pushed yet
+
+
+def test_preview_lines_are_what_the_cli_prints():
+    prefs = {**LBD_PREFS, "gusto_backfill_unworked_days": True}
+    _, (_, summary) = _run_cycle(prefs, _cycle_entries(), dry_run=True)
+    lines = g.preview_lines(summary)
+    assert lines[0] == "  Backfill days, Nov 1 to Nov 27:"
+    assert "  2026-11-01  09:00-15:00  6.00h  [backfill of Fri Oct 23]\n      FOR 10/23: db work" in lines
+    assert lines[-1] == g.describe_result(summary)
+    assert g.preview_lines({"error": "Log in to Gusto first."}) == ["Log in to Gusto first."]

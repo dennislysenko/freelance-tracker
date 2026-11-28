@@ -1617,6 +1617,66 @@ def _short(iso_day):
     return date.fromisoformat(iso_day).strftime("%b %-d")
 
 
+def default_window(prefs, state, now=None):
+    """The dates a push covers when none are given: the same as the dashboard's
+    Push to Gusto (through today), so a dry run previews the next real push."""
+    first_day_pref = prefs.get("gusto_sync_start_date") or ""
+    cycle = billing_cycle(prefs)
+    return manual_window(now or datetime.now(), state,
+                         date.fromisoformat(first_day_pref) if first_day_pref else None,
+                         cycle[0] if cycle else None)
+
+
+def preview_lines(summary):
+    """A run's plan as text: the days considered for backfill, every shift in
+    date order (and every entry not going to Gusto), issues, then the summary.
+    Shared by the CLI and the Settings "Preview next push" button."""
+    lines = []
+    if summary.get("error"):
+        return [summary["error"]]
+    days = summary.get("backfill_days")
+    if days:
+        def label(isos):
+            return ", ".join(date.fromisoformat(d).strftime("%b %-d") for d in isos) or "none"
+        lines.append(f"  Backfill days, {label([days['first']])} to {label([days['last']])}:")
+        lines.append(f"    unworked (used earliest first): {label(days['unworked'])}")
+        for why in ("Toggl time", "Gusto shift"):
+            skipped = [d for d, reason in days["worked"].items() if reason == why]
+            if skipped:
+                lines.append(f"    skipped, {why}: {label(skipped)}")
+    # One list in date order: backfill shifts, shifts on their real dates, and
+    # everything that is NOT going to Gusto, so every entry is accounted for.
+    rows = []
+    for shift in summary.get("backfill_shifts") or []:
+        works = [(date.fromisoformat(c["work_day"]).strftime("%a %b %-d"), c["minutes"] / 60)
+                 for c in shift["covers"]]
+        names = []
+        for name in dict.fromkeys(name for name, _ in works):
+            hours = sum(h for n, h in works if n == name)
+            names.append(name if len(set(n for n, _ in works)) == 1 else f"{name} {hours:g}h")
+        text = (f"  {shift['day']}  {shift['start'][11:16]}-{shift['stop'][11:16]}  "
+                f"{shift['hours']:.2f}h  [backfill of {', '.join(names)}]")
+        text += "".join(f"\n      {line}" for line in shift["note"].split("\n\n"))
+        rows.append((shift["day"], shift["start"], text))
+    for key, tag in (("planned", ""), ("waiting_entries", "  [waiting for an unworked day]"),
+                     ("held_entries", "  [held back, not pushed]")):
+        for item in summary.get(key) or []:
+            if item.get("pieces"):
+                continue
+            if key == "planned":
+                tag = ("  (already in Gusto, entered by hand)" if item.get("covered")
+                       else "  (already in Gusto)" if item.get("existing_shift_id") else "")
+            rows.append((item["day"], item["start"],
+                         f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
+                         f"{item['hours']:.2f}h  {item['note']}{tag}"))
+    for _, _, text in sorted(rows, key=lambda row: row[:2]):
+        lines.append(text)
+    for issue in summary["issues"]:
+        lines.append(f"  ! {issue['message']}")
+    lines.append(describe_result(summary))
+    return lines
+
+
 def main(argv=None):
     """CLI: `python gusto_sync.py login | dry-run | run [--start D --end D]`."""
     import argparse
@@ -1650,57 +1710,12 @@ def main(argv=None):
 
     prefs = load_preferences()
     if window is None:
-        # Same dates as the dashboard's Push to Gusto: through today, so a
-        # dry run previews what the next real push will do.
-        first_day_pref = prefs.get("gusto_sync_start_date") or ""
-        cycle = billing_cycle(prefs)
-        window = manual_window(datetime.now(), load_state(),
-                               date.fromisoformat(first_day_pref) if first_day_pref else None,
-                               cycle[0] if cycle else None)
+        window = default_window(prefs, load_state())
     if args.command == "dry-run":
         _, summary = run_sync(prefs, load_state(), dry_run=True, window=window)
     else:
         _, summary = run_locked(prefs, window=window)
-    days = summary.get("backfill_days")
-    if days:
-        def label(isos):
-            return ", ".join(date.fromisoformat(d).strftime("%b %-d") for d in isos) or "none"
-        print(f"  Backfill days, {label([days['first']])} to {label([days['last']])}:")
-        print(f"    unworked (used earliest first): {label(days['unworked'])}")
-        for why in ("Toggl time", "Gusto shift"):
-            skipped = [d for d, reason in days["worked"].items() if reason == why]
-            if skipped:
-                print(f"    skipped, {why}: {label(skipped)}")
-    # One list in date order: backfill shifts, shifts on their real dates, and
-    # everything that is NOT going to Gusto, so every entry is accounted for.
-    rows = []
-    for shift in summary.get("backfill_shifts") or []:
-        works = [(date.fromisoformat(c["work_day"]).strftime("%a %b %-d"), c["minutes"] / 60)
-                 for c in shift["covers"]]
-        names = []
-        for name in dict.fromkeys(name for name, _ in works):
-            hours = sum(h for n, h in works if n == name)
-            names.append(name if len(set(n for n, _ in works)) == 1 else f"{name} {hours:g}h")
-        text = (f"  {shift['day']}  {shift['start'][11:16]}-{shift['stop'][11:16]}  "
-                f"{shift['hours']:.2f}h  [backfill of {', '.join(names)}]")
-        text += "".join(f"\n      {line}" for line in shift["note"].split("\n\n"))
-        rows.append((shift["day"], shift["start"], text))
-    for key, tag in (("planned", ""), ("waiting_entries", "  [waiting for an unworked day]"),
-                     ("held_entries", "  [held back, not pushed]")):
-        for item in summary.get(key) or []:
-            if item.get("pieces"):
-                continue
-            if key == "planned":
-                tag = ("  (already in Gusto, entered by hand)" if item.get("covered")
-                       else "  (already in Gusto)" if item.get("existing_shift_id") else "")
-            rows.append((item["day"], item["start"],
-                         f"  {item['day']}  {item['start'][11:16]}-{item['stop'][11:16]}  "
-                         f"{item['hours']:.2f}h  {item['note']}{tag}"))
-    for _, _, text in sorted(rows, key=lambda row: row[:2]):
-        print(text)
-    for issue in summary["issues"]:
-        print(f"  ! {issue['message']}")
-    print(describe_result(summary))
+    print("\n".join(preview_lines(summary)))
     return 1 if summary["error"] else 0
 
 

@@ -174,6 +174,7 @@ class FreelanceTrackerApp(rumps.App):
                 'settings:refresh_stripe': self._dashboard_settings_refresh_stripe,
                 'settings:test_mcp': self._dashboard_settings_test_mcp,
                 'settings:gusto_login': self._dashboard_settings_gusto_login,
+                'settings:gusto_preview': self._dashboard_settings_gusto_preview,
                 'gusto_push': self._dashboard_gusto_push,
                 'gusto_push_surplus': self._dashboard_gusto_push_surplus,
                 'gusto_dismiss': self._dashboard_gusto_dismiss,
@@ -722,6 +723,41 @@ class FreelanceTrackerApp(rumps.App):
                 self.dashboard.settings_ack({"type": "gusto_login", "ok": False, "error": str(exc)})
 
         run_in_background(gusto_client.login, done, failed, name="gusto-login")
+
+    def _dashboard_settings_gusto_preview(self):
+        """Dry run of the next Push to Gusto for the Settings card: reads Gusto
+        in its visible window, writes nothing (1 fresh Toggl call, like a push)."""
+        from background_work import run_in_background
+
+        def reply(ok, lines=None, error=""):
+            if self.dashboard is not None:
+                self.dashboard.settings_ack({"type": "gusto_preview", "ok": ok,
+                                             "lines": lines or [], "error": error})
+
+        prefs = load_preferences()
+        if not gusto_sync.is_configured(prefs):
+            return reply(False, error="Turn on Push hours to Gusto, pick a project and save first.")
+        if self._gusto_running:
+            return reply(False, error="A Gusto push is running. Try again when it finishes.")
+        self._gusto_running = True
+        state = gusto_sync.load_state()
+        window = gusto_sync.default_window(prefs, state)
+
+        def work():
+            return gusto_sync.run_sync(prefs, state, dry_run=True, window=window)
+
+        def done(result):
+            self._gusto_running = False
+            _state, summary = result
+            if summary.get("error"):
+                return reply(False, error=summary["error"])
+            reply(True, lines=gusto_sync.preview_lines(summary))
+
+        def failed(exc):
+            self._gusto_running = False
+            reply(False, error=str(exc))
+
+        run_in_background(work, done, failed, name="gusto-preview")
 
     def _dashboard_assistant_ask(self, encoded_utterance):
         """Submit a natural-language command. Parsing happens on a worker."""
