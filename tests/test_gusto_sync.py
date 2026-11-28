@@ -972,71 +972,97 @@ def test_cap_covers_the_billing_cycle_not_each_month():
     assert session.ranges[0][0] == date(2026, 10, 1)
 
 
-def test_weekend_backfill_puts_closed_month_work_on_free_weekend_days():
-    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_day_hours": 8}
-    busy_sunday = _hand_shift("n8", 2026, 11, 8, 10, 60, "pipeline")  # Nov 8 already has a shift
-    session, (state, summary) = _run_cycle(prefs, _cycle_entries(),
-                                           existing=_billed_october() + [busy_sunday])
+def _shifts(session):
+    return [(a["clock_in"].date().isoformat(), a["clock_in"].strftime("%H:%M"),
+             round((a["clock_out"] - a["clock_in"]).total_seconds() / 3600, 2), a["note"])
+            for a in session.added]
 
-    shifts = [(a["clock_in"].date().isoformat(), a["clock_in"].strftime("%H:%M"),
-               round((a["clock_out"] - a["clock_in"]).total_seconds() / 3600, 2), a["note"])
-              for a in session.added]
-    assert shifts == [
-        ("2026-11-01", "09:00", 6.0, "FOR 10/23: db work"),
-        ("2026-11-01", "15:00", 2.0, "FOR 10/26: radar"),
-        ("2026-11-07", "09:00", 5.0, "FOR 10/26: radar"),
-        ("2026-11-07", "14:00", 3.0, "FOR 10/27: tiles"),
-        ("2026-11-14", "09:00", 3.0, "FOR 10/27: tiles"),
+
+def _as_gusto(session):
+    return [{"id": a["id"], "date": a["clock_in"].date().isoformat(),
+             "minutes": round((a["clock_out"] - a["clock_in"]).total_seconds() / 60),
+             "clock_in": a["clock_in"].isoformat(), "clock_out": a["clock_out"].isoformat(),
+             "notes": [a["note"]]} for a in session.added]
+
+
+def test_backfill_puts_closed_month_work_on_unworked_days_one_shift_per_day():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_day_hours": 8}
+    worked_sunday = _hand_shift("n8", 2026, 11, 8, 10, 60, "outage")  # a worked weekend day
+    session, (state, summary) = _run_cycle(prefs, _cycle_entries(),
+                                           existing=_billed_october() + [worked_sunday])
+
+    # Nov 2 and 3 have Toggl time, so after Sun Nov 1 the next unworked day is Wed Nov 4.
+    # The 1h already on Nov 8 is in this cycle: 19h fit the 20h cap and Oct 27 is split.
+    assert _shifts(session) == [
+        ("2026-11-01", "09:00", 8.0, "FOR 10/23: db work\n\nFOR 10/26: radar"),
+        ("2026-11-04", "09:00", 8.0, "FOR 10/26: radar\n\nFOR 10/27: tiles"),
+        ("2026-11-05", "09:00", 3.0, "FOR 10/27: tiles"),
     ]
-    # The 1h already on Nov 8 is in this cycle too: 19h fit, Oct 27 is split.
-    assert summary["pushed"] == 5 and summary["hours"] == 19
-    assert summary["backfill_hours"] == 19
-    assert summary["held"][0]["hours"] == 15.0
-    assert state["pushed"]["3"]["partial"]
+    assert summary["pushed"] == 3 and summary["hours"] == 19
+    assert summary["backfill_hours"] == 19 and summary["issues"] == []
     record = state["pushed"]["2"]
     assert record["matched_by"] == "backfill" and len(record["shift_ids"]) == 2
+    assert sorted(record["shift_minutes"].values()) == [120, 300]
     assert record["bucket_day"] == "2026-11-01"
-    assert summary["issues"] == []  # its own new shifts are not "missing"
+    assert state["pushed"]["3"]["partial"]
+    assert g.pushed_hours_by_month(state, g.billing_cycle(prefs)) == {"2026-10-23..2026-11-30": 19.0}
 
-    # Next run: nothing pushed again, nothing flagged; Gusto now has the shifts.
-    added = [{"id": a["id"], "date": a["clock_in"].date().isoformat(),
-              "minutes": round((a["clock_out"] - a["clock_in"]).total_seconds() / 60),
-              "clock_in": a["clock_in"].isoformat(), "clock_out": a["clock_out"].isoformat(),
-              "notes": [a["note"]]} for a in session.added]
-    existing = _billed_october() + [busy_sunday] + added
+    # Next run: nothing pushed again, nothing flagged.
+    added = _as_gusto(session)
+    existing = _billed_october() + [worked_sunday] + added
     again, (state2, summary2) = _run_cycle(prefs, _cycle_entries(), state=state, existing=existing)
     assert again.added == [] and summary2["issues"] == []
     out = g.compare_hours(_cycle_entries()[:3], PROJECT_ID, added, state2)
     assert out["toggl_only"] == [] and out["gusto_only"] == []
 
-    # A backfilled shift deleted in Gusto is flagged.
+    # A backfill shift deleted in Gusto is flagged.
     _, (_, summary3) = _run_cycle(prefs, _cycle_entries(), state=state2,
                                   existing=[s for s in existing if s["id"] != added[0]["id"]])
-    assert [i["message"] for i in summary3["issues"]] == [
-        "Fri Oct 23 (db work): Gusto has 0h of its weekend backfill, Toggl has 6h. Not pushed again; fix it in Gusto"]
+    assert summary3["issues"][0] == {
+        "kind": "backfill_mismatch", "day": "2026-11-01",
+        "message": "Sun Nov 1: the backfill shift has 0h in Gusto, the app put 8h there. "
+                   "Not pushed again; fix it in Gusto"}
 
 
-def test_dry_run_marks_backfill_rows(capsys, monkeypatch):
+def test_lost_ledger_adopts_combined_backfill_shifts():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True}
+    first, _ = _run_cycle(prefs, _cycle_entries())
+    session, (state, summary) = _run_cycle(prefs, _cycle_entries(), existing=_as_gusto(first))
+    assert session.added == [] and summary["issues"] == []
+    assert summary["adopted"] == 3
+    assert {state["pushed"][k]["matched_by"] for k in ("1", "2", "3")} == {"combined"}
+
+
+def test_dry_run_shows_where_backfill_lands(capsys, monkeypatch):
     prefs = {**LBD_PREFS, "gusto_weekend_backfill": True}
     _, (_, summary) = _run_cycle(prefs, _cycle_entries(), dry_run=True)
     assert g.describe_result(summary).startswith(
-        "Would push 5 shifts (20.00h) for Oct 23–Nov 22 · 20h of it on weekends (closed-month work)")
+        "Would push 3 shifts (20.00h) for Oct 23\u2013Nov 22 \u00b7 20h of it backfilled onto unworked days (closed-month work)")
     monkeypatch.setattr(g, "run_sync", lambda *a, **k: (None, summary))
     monkeypatch.setattr(g, "load_state", lambda: {})
     monkeypatch.setattr("preferences.load_preferences", lambda: prefs)
     g.main(["dry-run"])
     out = capsys.readouterr().out
-    assert "2026-11-01  09:00-15:00  6.00h  FOR 10/23: db work  [weekend backfill of Fri Oct 23]" in out
+    assert "2026-11-01  09:00-17:00  8.00h  [backfill of Fri Oct 23 6h, Mon Oct 26 2h]" in out
+    assert "      FOR 10/23: db work\n      FOR 10/26: radar" in out
+    # Entries that will not go to Gusto are listed too.
+    assert "2026-11-02  09:00-16:00  7.00h  pipeline  [held back, not pushed]" in out
 
 
-def test_backfill_waits_when_no_weekend_day_is_free():
-    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_day_hours": 4}
-    # Thu Nov 5: only Nov 1 (Sun) is a past weekend day of November.
-    _, (_, summary) = _run_cycle(prefs, _cycle_entries()[:2], dry_run=True,
-                                 now=datetime(2026, 11, 5, 10, 0))
-    assert summary["backfill_hours"] == 0
-    assert summary["backfill_waiting_hours"] == 13.0
-    assert "13h waiting for a free weekend day" in g.describe_result(summary)
+def test_days_combine_up_to_the_ceiling_when_unworked_days_run_out():
+    # Thu Nov 5: the push window ends Sun Nov 1, the only unworked day so far.
+    early = datetime(2026, 11, 5, 10, 0)
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_backfill_max_day_hours": 14}
+    session, (_, summary) = _run_cycle(prefs, _cycle_entries()[:2], now=early)
+    assert _shifts(session) == [("2026-11-01", "09:00", 13.0, "FOR 10/23: db work\n\nFOR 10/26: radar")]
+    assert summary["backfill_waiting_hours"] == 0
+
+    # Default 12h ceiling: the 7h entry does not fit after the 6h one and waits.
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True}
+    session, (_, summary) = _run_cycle(prefs, _cycle_entries()[:2], now=early)
+    assert _shifts(session) == [("2026-11-01", "09:00", 6.0, "FOR 10/23: db work")]
+    assert summary["backfill_waiting_hours"] == 7.0
+    assert "7h waiting for an unworked day" in g.describe_result(summary)
 
 
 def test_backfill_never_moves_billed_or_open_month_work():
@@ -1047,3 +1073,48 @@ def test_backfill_never_moves_billed_or_open_month_work():
     days = sorted(a["clock_in"].date().isoformat() for a in session.added)
     assert days == ["2026-11-02"]  # Oct 21 is outside the window (billed); Nov 2 on its date
     assert summary["backfill_hours"] == 0
+
+
+def test_keep_entries_whole_holds_the_crossing_entry_uncut():
+    prefs = {**CAPPED_PREFS, "gusto_keep_entries_whole": True}
+    entries = [_entry(1, _local(2026, 10, 6, 9), 180, "a"), _entry(2, _local(2026, 10, 7, 9), 120, "b"),
+               _entry(3, _local(2026, 10, 8, 9), 30, "c")]
+    session = FakeSession()
+    state, summary = g.run_sync(prefs, {"pushed": {}}, now=datetime(2026, 10, 12, 9, 30),
+                                session_factory=_factory(session),
+                                entries_provider=lambda start, end: entries,
+                                projects_provider=lambda: {PROJECT_ID: {"name": "Acme"}})
+    # 4h cap: 3h pushed, the 2h entry is not cut to 1h, and later ones wait too.
+    assert [a["note"] for a in session.added] == ["a"]
+    assert "partial" not in state["pushed"]["1"] and "2" not in state["pushed"]
+    assert summary["held"] == [{"month": "2026-10", "hours": 2.5, "entries": 2, "room": 1.0, "whole": True}]
+    assert g.held_text(summary["held"][0], 4) == "Oct: 2.5h held back to keep entries whole (1h under the 4h cap)"
+    assert g.held_needs_attention(summary["held"]) == []
+
+
+def test_keep_entries_whole_backfills_one_entry_per_day():
+    prefs = {**LBD_PREFS, "gusto_weekend_backfill": True, "gusto_keep_entries_whole": True}
+    session, (state, summary) = _run_cycle(prefs, _cycle_entries())
+    # 6h + 7h + 7h = 20h cap. Nov 1 has 2h left after the first: each 7h entry takes its own day.
+    assert _shifts(session) == [
+        ("2026-11-01", "09:00", 6.0, "FOR 10/23: db work"),
+        ("2026-11-04", "09:00", 7.0, "FOR 10/26: radar"),
+        ("2026-11-05", "09:00", 7.0, "FOR 10/27: tiles"),
+    ]
+    assert all(len(state["pushed"][k]["shift_ids"]) == 1 for k in ("1", "2", "3"))
+    assert summary["issues"] == []
+
+
+def test_whole_entry_longer_than_the_limit_takes_an_untouched_day():
+    item = {"backfill": True, "day": "2026-10-27", "hours": 9.0, "note": "long", "toggl_id": "1"}
+    short = {"backfill": True, "day": "2026-10-26", "hours": 2.0, "note": "short", "toggl_id": "2"}
+    placed, waiting, shifts = g.place_backfill([short, item], [date(2026, 11, 1), date(2026, 11, 7)], 8, whole=True)
+    assert waiting == []
+    assert [(s["day"], s["hours"], s["note"]) for s in shifts] == [
+        ("2026-11-01", 2.0, "FOR 10/26: short"), ("2026-11-07", 9.0, "FOR 10/27: long")]
+
+
+def test_backfill_days_are_any_unworked_day():
+    busy = {date(2026, 11, 2), date(2026, 11, 7)}
+    assert g.backfill_days(date(2026, 11, 1), date(2026, 11, 8), busy) == [
+        date(2026, 11, d) for d in (1, 3, 4, 5, 6, 8)]

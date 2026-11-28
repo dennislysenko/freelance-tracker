@@ -258,12 +258,22 @@ If the project has a **Last billed** date, the cap covers the billing cycle
 instead of each calendar month: everything since the day after your last bill
 counts against one cap, the same window the dashboard paces.
 
-**Put closed-month hours on weekends** (Settings → Integrations → Gusto, off by
-default) is for when a month is already closed in Gusto but you still have
-unbilled hours from it. Instead of their real dates, those hours go onto free
-Saturdays and Sundays of the open month, up to the hours per day you set, each
-shift noted with the day you did the work ("FOR 10/27: …"). The dry run marks
-those rows `[weekend backfill of Tue Oct 27]`.
+**Put closed-month hours on unworked days** (Settings → Integrations → Gusto,
+off by default) is for when a month is already closed in Gusto but you still
+have unbilled hours from it. Instead of their real dates, those hours go onto
+the open month's unworked days, earliest first: any day, weekday or weekend,
+with no Gusto shift and no Toggl time on the project (so a weekend you worked
+is left alone). Each day gets one shift, up to the hours per day you set, whose
+note lists the work it covers ("FOR 10/27: …", then "FOR 10/28: …"). If the
+unworked days run out, days are combined up to the higher limit (12h by
+default) and anything left waits. The dry run shows each of these shifts on the
+day it will land, `[backfill of Tue Oct 27 7h, Wed Oct 28 1h]`, and lists every
+entry that is held back or still waiting.
+
+**Keep entries whole** (same place, off by default) stops the app cutting an
+entry in two: the entry that would cross the cap is held back whole, so the
+month ends a little under the cap, and a backfill puts each entry on a
+single day.
 
 The app only ever adds shifts; it never edits or deletes anything in Gusto. It
 uses Gusto's web app in a visible Chrome window (Gusto has no API contractors
