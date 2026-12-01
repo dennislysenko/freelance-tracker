@@ -178,6 +178,10 @@ class FreelanceTrackerApp(rumps.App):
                 'gusto_push': self._dashboard_gusto_push,
                 'gusto_push_surplus': self._dashboard_gusto_push_surplus,
                 'gusto_dismiss': self._dashboard_gusto_dismiss,
+                'billing:open': self._dashboard_billing_preview,
+                'billing:preview': self._dashboard_billing_preview,
+                'billing:confirm': self._dashboard_billing_confirm,
+                'billing:dismiss': self._dashboard_billing_dismiss,
                 'upwork_push': self._dashboard_upwork_push,
                 'upwork_setup_extensions': self._dashboard_upwork_setup_extensions,
                 'upwork_setup_folder': self._dashboard_upwork_setup_folder,
@@ -187,6 +191,13 @@ class FreelanceTrackerApp(rumps.App):
             })
         else:
             _debug(f"Dashboard disabled: missing optional dependency ({DASHBOARD_IMPORT_ERROR})")
+
+        try:
+            # Last billed dates set before the billing log existed become its first records.
+            import billing_log
+            billing_log.reconcile(load_preferences())
+        except Exception as exc:
+            _debug(f"billing log reconcile failed: {exc}")
 
         self.update_display()
 
@@ -531,6 +542,91 @@ class FreelanceTrackerApp(rumps.App):
             self.dashboard.set_gusto_card(None)
             self.dashboard.refresh_contents()
 
+    # --- Billing periods ---------------------------------------------------
+
+    def _billing_card(self, prefs, project_name, cutoff=None, replace_last=False,
+                      destination=None, note=""):
+        """The "Mark billed" overlay's state: a preview plus the period history."""
+        import billing_close
+        import billing_log
+
+        latest = billing_log.latest_period(project_name)
+        view = billing_close.preview(prefs, project_name, cutoff=cutoff or None,
+                                     replace_last=replace_last)
+        start = billing_log.parse_ts(view["start"])
+        card = dict(view)
+        card["start_label"] = (start.strftime("%a %b %-d, %-I:%M %p") if billing_log.is_midday(start)
+                               else start.strftime("%a %b %-d"))
+        card["summary"] = billing_close.summary_line(view)
+        card["destination"] = destination or view["destination"]
+        card["note"] = note or ""
+        card["can_replace"] = bool(latest and latest.get("start"))
+        card["last_period"] = billing_log.describe_period(latest) if latest else ""
+        card["history"] = [billing_log.describe_period(r)
+                           for r in reversed(billing_log.periods(project_name)[-6:])]
+        if view["over_cap_hours"] and (prefs.get("gusto_project") or "").strip() == project_name:
+            card["gusto_note"] = (
+                "Gusto stops at the cap. To put the extra hours in Gusto, use Export/Invoice \u2192 "
+                "Push surplus to Gusto before the month's deadline; it sends every held hour, "
+                "not only those up to this cutoff."
+            )
+        return card
+
+    def _dashboard_billing_preview(self, payload):
+        """Open the "Mark billed" overlay, or recompute it for an edited cutoff."""
+        if self.dashboard is None:
+            return
+        import billing_close
+
+        project_name = str(payload.get("project") or "")
+        try:
+            card = self._billing_card(
+                load_preferences(), project_name, cutoff=payload.get("cutoff"),
+                replace_last=bool(payload.get("replace_last")),
+                destination=payload.get("destination"), note=str(payload.get("note") or ""))
+        except Exception as exc:
+            _debug(f"billing preview failed for {project_name}: {exc}")
+            message = str(exc) if isinstance(exc, billing_close.CloseError) else f"Could not read the hours: {exc}"
+            card = {"project": project_name, "fatal": message}
+        self.dashboard.set_billing_card(card)
+        self.dashboard.refresh_contents()
+
+    def _dashboard_billing_confirm(self, payload):
+        """Close the period: append it to the billing log and move the last billed date."""
+        if self.dashboard is None:
+            return
+        import billing_close
+        import billing_log
+
+        project_name = str(payload.get("project") or "")
+        prefs = load_preferences()
+        try:
+            record = billing_close.close(
+                prefs, project_name, payload.get("cutoff") or None,
+                destination=payload.get("destination") or None,
+                note=str(payload.get("note") or ""),
+                replace_last=bool(payload.get("replace_last")))
+            save_preferences(prefs)
+        except billing_close.CloseError as exc:
+            self._dashboard_billing_preview(payload)
+            _debug(f"billing close refused for {project_name}: {exc}")
+            return
+        except Exception as exc:
+            _debug(f"billing close failed for {project_name}: {exc}")
+            self.dashboard.set_billing_card({"project": project_name, "fatal": f"Nothing was recorded: {exc}"})
+            self.dashboard.refresh_contents()
+            return
+        self.dashboard.set_billing_card({
+            "project": project_name, "done": True,
+            "message": billing_log.describe_period(record),
+        })
+        self.update_display()
+
+    def _dashboard_billing_dismiss(self, _payload=None):
+        if self.dashboard is not None:
+            self.dashboard.set_billing_card(None)
+            self.dashboard.refresh_contents()
+
     # --- Upwork push -------------------------------------------------------
 
     def _upwork_plans(self, fresh=False):
@@ -790,7 +886,7 @@ class FreelanceTrackerApp(rumps.App):
 
     def _build_exportable_projects(self):
         """Return list of projects eligible for CSV export or Stripe invoicing."""
-        from toggl_data import get_projects, get_effective_project_rate, compute_lbd_cap_fill_date
+        from toggl_data import get_projects, get_effective_project_rate, compute_lbd_cap_fill_date, get_unbilled_start_day
         prefs = load_preferences()
         retainer_rates = prefs.get('retainer_hourly_rates', {})
         projects_config = prefs.get('projects', {})
@@ -809,9 +905,11 @@ class FreelanceTrackerApp(rumps.App):
             defn = projects_config.get(name, {})
             lbd = defn.get('last_billed_date') if defn.get('billing_type') == 'hourly_with_cap' else None
             cap_fill_date = ''
+            unbilled_start = ''
             if lbd:
                 try:
                     last_billed = datetime.strptime(lbd, '%Y-%m-%d').date()
+                    unbilled_start = get_unbilled_start_day(name, last_billed).isoformat()
                     cap_fill_date = compute_lbd_cap_fill_date(
                         name, last_billed, defn.get('cap_hours', 0), projects
                     ) or ''
@@ -821,6 +919,7 @@ class FreelanceTrackerApp(rumps.App):
                 'id': str(pid),
                 'name': name,
                 'last_billed_date': lbd or '',
+                'unbilled_start': unbilled_start,
                 'cap_fill_date': cap_fill_date,
                 'stripe_customer_id': stripe_project_customers.get(name, ''),
             })
@@ -829,7 +928,7 @@ class FreelanceTrackerApp(rumps.App):
 
     def _build_dashboard_projects(self):
         """Return dashboard project capability data for CSV, Stripe, and Upwork actions."""
-        from toggl_data import get_projects, get_effective_project_rate, compute_lbd_cap_fill_date
+        from toggl_data import get_projects, get_effective_project_rate, compute_lbd_cap_fill_date, get_unbilled_start_day
 
         prefs = load_preferences()
         retainer_rates = prefs.get('retainer_hourly_rates', {})
@@ -849,9 +948,11 @@ class FreelanceTrackerApp(rumps.App):
             defn = projects_config.get(name, {})
             lbd = defn.get('last_billed_date') if defn.get('billing_type') == 'hourly_with_cap' else None
             cap_fill_date = ''
+            unbilled_start = ''
             if lbd:
                 try:
                     last_billed = datetime.strptime(lbd, '%Y-%m-%d').date()
+                    unbilled_start = get_unbilled_start_day(name, last_billed).isoformat()
                     cap_fill_date = compute_lbd_cap_fill_date(
                         name, last_billed, defn.get('cap_hours', 0), projects
                     ) or ''
@@ -865,6 +966,7 @@ class FreelanceTrackerApp(rumps.App):
                 'can_export': can_bill,
                 'can_invoice': can_bill,
                 'last_billed_date': lbd or '',
+                'unbilled_start': unbilled_start,
                 'cap_fill_date': cap_fill_date,
                 'stripe_customer_id': stripe_project_customers.get(name, ''),
                 'upwork_contract_id': upwork_contracts.get(name, ''),
@@ -1166,9 +1268,10 @@ class FreelanceTrackerApp(rumps.App):
         start_d = end_d = None
         if defn.get('billing_type') == 'hourly_with_cap' and defn.get('last_billed_date'):
             try:
-                from toggl_data import compute_lbd_cap_fill_date, get_projects as _get_projects
+                from toggl_data import (compute_lbd_cap_fill_date, get_projects as _get_projects,
+                                        get_unbilled_start_day)
                 last_billed = datetime.strptime(defn['last_billed_date'], '%Y-%m-%d').date()
-                start_d = last_billed + _td(days=1)
+                start_d = get_unbilled_start_day(project_name, last_billed)
                 cap_fill_iso = compute_lbd_cap_fill_date(
                     project_name, last_billed, defn.get('cap_hours', 0), _get_projects()
                 )

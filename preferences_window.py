@@ -1285,6 +1285,12 @@ class PreferencesWindowController:
         save_preferences(new_prefs)
         save_integration_settings(integration_settings)
         try:
+            # A last billed date typed here becomes a period in the billing log.
+            import billing_log
+            billing_log.reconcile(new_prefs)
+        except Exception:
+            pass
+        try:
             import toggl_data
             toggl_data.reset_billable_policy()
         except Exception:

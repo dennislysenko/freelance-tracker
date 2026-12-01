@@ -94,6 +94,7 @@ behind.
 | `get_projection` | The full projection including the raw `trace` terms and days-off dates |
 | `get_project_rules` | Project definitions, targets, rev share, vacation settings, plus each rule in plain English |
 | `get_time_entries` | Cached entries between two dates (max 92 days), grouped by day, optional project filter |
+| `get_billing_periods` | The billing log for capped projects: each closed period (start, billed-through timestamp, hours billed, cap and rate then, where it was billed) and where unbilled time starts now. Optional project filter. Read only |
 | `get_data_freshness` | Cache ages, whether today's data is past its TTL, whether the server is enabled and writable |
 | `get_gusto_hours` | Hours actually in your Gusto contractor timesheet between two dates (default: this month), by day, compared with the cached Toggl entries of the project you push to Gusto: totals, difference, entries not in Gusto yet, shifts with no matching entry |
 

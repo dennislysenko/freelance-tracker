@@ -15,6 +15,7 @@ A macOS menu bar app that tracks your daily, weekly, and monthly freelance earni
 - 🔄 **Auto-refresh** every 30 minutes
 - 📈 **Month projection** based on pace, accounting for planned days off
 - 🧾 **Invoice-date pacing** for capped projects — paces from your last bill, not the 1st of the month
+- 📒 **Billing periods log** — mark a capped project billed from the dashboard and keep a history of every period: when it was billed through (to the minute), hours billed, and where it went. If you hit the cap mid-day, the next period starts right there, so the rest of that day counts toward next month. The cap is only the default: move the cutoff later to bill more
 - 💼 **Project definitions** with billing types: hourly, capped hourly, and fixed monthly
 - 🔁 **Carryover tracking** for capped and fixed-monthly projects across months
 - 🚫 **Non-billable time** — entries you mark non-billable in Toggl (say, fixing your own bug) are shown next to your hours ("+1.5h non-billable") but never count toward earnings, targets, caps, carryover, the projection, CSV exports, invoices, or Gusto. On Toggl's free plan (no billable rates, so Toggl marks every entry non-billable) all your time counts automatically; **Settings → Toggl → Assume all hours are billable** forces that on any plan
@@ -163,6 +164,8 @@ The app automatically calculates your projected monthly earnings based on:
 - **Projection**: Fixed monthly amounts + rev share + hourly earned so far + daily average × workable days still ahead. It never drops below what you've already earned, and on the last workday it equals your actual month.
 
 For `hourly_with_cap` projects that set `last_billed_date`, the dashboard switches to billing-cycle pacing instead of calendar-month pacing: unbilled hours are measured from `last_billed_date + 1 day`, and the pace marker / capped projection run through the end of the following month. This keeps billing-ahead retainers from looking artificially behind just because the current calendar month is mostly over.
+
+**Marking a period billed.** A capped project's row shows where it is billed through. Once the cap is reached it offers an orange **Cap filled: mark billed…**; if the billing cycle ends under the cap it offers **Mark billed…**. Mid-period there is nothing to bill, so the row only has an **Edit** link for fixing the last close. The card proposes the moment the cap filled as the cutoff, so you bill exactly the cap and anything after it starts the next period. Change the date and time to bill more or less; **Bill to cap** puts it back. Confirming adds the period to a local log (`~/Library/Application Support/TogglMenuBar/billing_periods.json`) and moves **Last billed** to match. To fix a mistake, tick **Correct the last period** and confirm again: the old record is kept and marked replaced. Typing a **Last billed** date in Settings still works and is logged as a whole-day cutoff.
 
 Example: If you earned $1,000 hourly in 4 worked days and have 12 workable days left (no days off among them), your hourly projection is $1,000 + $250 × 12 = $4,000.
 

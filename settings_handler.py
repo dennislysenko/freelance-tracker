@@ -215,6 +215,15 @@ def _validate_openai_key(api_key: str):
     return [] if ok else [f"OpenAI API Key: {message}"]
 
 
+def _record_billed_dates(prefs):
+    """A last billed date typed into Settings becomes a period in the billing log."""
+    try:
+        import billing_log
+        billing_log.reconcile(prefs)
+    except Exception:
+        pass
+
+
 def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Apply a settings save payload. Returns `{ok, errors}`.
 
@@ -319,6 +328,7 @@ def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
     if prefs_changed:
         save_preferences(new_prefs)
         _forget_billable_policy()
+        _record_billed_dates(new_prefs)
     if integrations_changed and integration_settings is not None:
         save_integration_settings(integration_settings)
     if carryover_writes:

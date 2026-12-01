@@ -306,7 +306,22 @@ def status_view(prefs, state, now=None, running=False):
         "held_hours": held_hours,
         "held_alert": held_alert,
         "pushed_line": pushed_line(state, cap, now, cycle),
+        "cycle_filled": cycle_filled(state, cap, now, cycle),
     }
+
+
+def cycle_filled(state, cap, now=None, cycle=None):
+    """True once the ledger holds the full cap for the period being billed:
+    the project's billing cycle, else the current calendar month."""
+    if not cap:
+        return False
+    now = now or datetime.now()
+    if cycle:
+        cutoff = getattr(cycle, "cutoff", None)
+        period = period_key(cycle[0], cycle, at=cutoff or now)
+    else:
+        period = period_key(now.date())
+    return pushed_hours_by_month(state, cycle).get(period, 0.0) >= cap - 1e-6
 
 
 def pushed_line(state, cap=None, now=None, cycle=None):
@@ -317,7 +332,7 @@ def pushed_line(state, cap=None, now=None, cycle=None):
     the last successful push, not a live read of Gusto.
     """
     now = now or datetime.now()
-    period = period_key(now.date(), cycle)
+    period = period_key(now.date(), cycle, at=now)
     hours = round(pushed_hours_by_month(state, cycle).get(period, 0.0), 2)
     of_cap = f" of {cap:g}h" if cap else ""
     text = f"Gusto: {hours:g}h{of_cap} pushed for {_month_label(period)}"
@@ -770,13 +785,30 @@ def cap_hours(prefs):
     return float(cap) if cap > 0 else None
 
 
+class Cycle(tuple):
+    """A billing cycle: `(first day, last day)`, plus `cutoff` when the cycle
+    starts inside its first day (the cap filled mid-day and the period was
+    closed there). Time on the first day before `cutoff` is already billed."""
+
+    cutoff = None
+
+    def __new__(cls, first, last, cutoff=None):
+        self = super().__new__(cls, (first, last))
+        self.cutoff = cutoff
+        return self
+
+
 def billing_cycle(prefs):
     """(first, last) day of the Gusto project's billing cycle, or None.
 
     For an `hourly_with_cap` project with a last billed date the cap covers
     every unbilled hour since that bill, through the end of the following
     month (the same window the dashboard paces), not each calendar month.
+    The billing log can put the cutoff inside a day (`Cycle.cutoff`): the
+    cycle then starts on that day, at that time.
     """
+    import billing_log
+
     project = (prefs.get("gusto_project") or "").strip()
     defn = (prefs.get("projects") or {}).get(project) or {}
     if defn.get("billing_type") != "hourly_with_cap" or not defn.get("last_billed_date"):
@@ -786,22 +818,48 @@ def billing_cycle(prefs):
     except ValueError:
         return None
     year, month = (last_billed.year + 1, 1) if last_billed.month == 12 else (last_billed.year, last_billed.month + 1)
-    return last_billed + timedelta(days=1), date(year, month, calendar.monthrange(year, month)[1])
+    last = date(year, month, calendar.monthrange(year, month)[1])
+    cutoff = billing_log.cutoff_for(project, last_billed)
+    if cutoff is not None and billing_log.is_midday(cutoff):
+        return Cycle(cutoff.astimezone().date(), last, cutoff)
+    return Cycle(last_billed + timedelta(days=1), last)
 
 
-def period_key(day, cycle=None):
+def period_key(day, cycle=None, at=None):
     """The cap period a day belongs to: its billing cycle "YYYY-MM-DD..YYYY-MM-DD",
     else its calendar month "YYYY-MM". A cycle that is exactly one calendar
-    month keeps the month key, so month-end billing reads as before."""
+    month keeps the month key, so month-end billing reads as before.
+
+    When the cycle starts inside its first day, `at` (the moment in question)
+    decides which side of the cutoff that day's time is on; without it the
+    time counts as already billed."""
     if isinstance(day, str):
         day = date.fromisoformat(day[:10])
     if cycle and cycle[0] <= day <= cycle[1]:
         first, last = cycle
+        cutoff = getattr(cycle, "cutoff", None)
+        if cutoff is not None and day == first:
+            if at is None:
+                return day.isoformat()[:7]
+            if isinstance(at, str):
+                at = _parse(at)
+            if at.tzinfo is None:
+                at = at.astimezone()
+            if at < cutoff:
+                return day.isoformat()[:7]
         if first.day == 1 and (first.year, first.month) == (last.year, last.month) \
                 and last.day == calendar.monthrange(last.year, last.month)[1]:
             return first.isoformat()[:7]
         return f"{first.isoformat()}..{last.isoformat()}"
     return day.isoformat()[:7]
+
+
+def _item_period(item, cycle=None):
+    """The cap period a planned or held item counts in: where its backfill
+    lands (`bucket_day`), else its own start."""
+    if item.get("bucket_day"):
+        return period_key(item["bucket_day"], cycle, at=getattr(cycle, "cutoff", None))
+    return period_key(item["day"], cycle, at=item.get("start"))
 
 
 def _record_hours(record):
@@ -825,7 +883,14 @@ def pushed_hours_by_month(state, cycle=None):
             day = rec.get("bucket_day") or rec.get("day") or record.get("day")
             if not day or not rec.get("start"):
                 continue
-            month = period_key(day, cycle)
+            if rec.get("bucket_day"):
+                at = getattr(cycle, "cutoff", None)
+            else:
+                try:
+                    at = _parse(rec["start"])
+                except (TypeError, ValueError):
+                    at = None
+            month = period_key(day, cycle, at=at)
             shift = rec.get("shift_id") if rec.get("matched_by") != "backfill" else None
             if shift:
                 if str(shift) in seen:
@@ -842,7 +907,11 @@ def gusto_hours_by_month(shifts, cycle=None):
         day = _shift_day(shift)
         if day is None:
             continue
-        month = period_key(day, cycle)
+        try:
+            at = _parse(shift["clock_in"])
+        except (KeyError, TypeError, ValueError):
+            at = None
+        month = period_key(day, cycle, at=at)
         totals[month] = totals.get(month, 0.0) + _shift_minutes(shift) / 60
     return totals
 
@@ -879,7 +948,7 @@ def apply_cap(plan, state, cap, allow_surplus=False, shifts=None, cycle=None, sp
     used = pushed_hours_by_month(state, cycle)
     for item in plan:
         if is_adopted(item):
-            month = period_key(item.get("bucket_day") or item["day"], cycle)
+            month = _item_period(item, cycle)
             used[month] = used.get(month, 0.0) + item["hours"]
     if shifts is not None:
         for month, hours in gusto_hours_by_month(shifts, cycle).items():
@@ -887,7 +956,7 @@ def apply_cap(plan, state, cap, allow_surplus=False, shifts=None, cycle=None, sp
     full = set()
     to_push, held = [], []
     for item in plan:
-        month = period_key(item.get("bucket_day") or item["day"], cycle)
+        month = _item_period(item, cycle)
         if is_adopted(item):
             to_push.append(item)
             continue
@@ -919,7 +988,7 @@ def held_by_month(held, cycle=None):
     (`month` is the period key: "YYYY-MM", or a billing cycle)."""
     months = {}
     for item in held:
-        month = period_key(item.get("bucket_day") or item["day"], cycle)
+        month = _item_period(item, cycle)
         row = months.setdefault(month, {"month": month, "hours": 0.0, "entries": 0,
                                         "room": item.get("room", 0.0)})
         row["hours"] += item["hours"]
@@ -961,18 +1030,23 @@ def overflow_note(work_day, note):
     return f"FOR {work_day.month}/{work_day.day}: {note}"
 
 
-def mark_backfill(plan, now, after=None):
+def mark_backfill(plan, now, after=None, cutoff=None):
     """Flag planned entries whose month is closed in Gusto for backfill.
 
-    Only work after the last bill (`after`) is moved: billed hours are already
-    in Gusto. Each flagged item counts in the cap period of the first open
+    Only work after the last bill is moved: billed hours are already in
+    Gusto. `after` is the last billed day; `cutoff` (a datetime) is used
+    instead when the bill ended inside a day, so that day's later work still
+    moves. Each flagged item counts in the cap period of the first open
     month (`bucket_day`), where its shifts will land.
     """
     for item in plan:
         if is_adopted(item):
             continue
         work = date.fromisoformat(item["day"])
-        if after and work <= after:
+        if cutoff is not None and item.get("start") is not None:
+            if item["start"] < cutoff:
+                continue
+        elif after and work <= after:
             continue
         if month_closed(work, now):
             item["backfill"] = True
@@ -1348,7 +1422,8 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
             existing = session.list_shifts(tracker_id, list_start, list_end)
             plan = plan_pushes(entries, project_id, state, start, end, existing)
             if backfill:
-                mark_backfill(plan, now, after=cycle[0] - timedelta(days=1) if cycle else None)
+                mark_backfill(plan, now, after=cycle[0] - timedelta(days=1) if cycle else None,
+                              cutoff=getattr(cycle, "cutoff", None))
             plan, held = apply_cap(plan, state, summary["cap"], allow_surplus,
                                    shifts=existing, cycle=cycle, split=not whole)
             if any(item.get("backfill") for item in plan):

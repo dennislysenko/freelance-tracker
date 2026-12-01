@@ -144,6 +144,17 @@ class ActionMessageHandler(objc.lookUpClass('NSObject')):
                 else:
                     callback(payload)
             return
+        if action.startswith("billing:"):
+            # "billing:<name> <json-payload>" (open | preview | confirm | dismiss)
+            name, _, payload_str = action[len("billing:"):].partition(" ")
+            try:
+                payload = json.loads(payload_str) if payload_str else {}
+            except ValueError:
+                payload = {}
+            callback = self._callbacks.get(f"billing:{name}")
+            if callback:
+                callback(payload if isinstance(payload, dict) else {})
+            return
         if action.startswith("export_csv:"):
             parts = action.split(":")
             # export_csv:{project_id}:{start_iso}:{end_iso}
@@ -329,6 +340,8 @@ class DashboardPanelController:
         # `card` is the result overlay shown after a manual push.
         self._gusto_status = None
         self._gusto_card = None
+        # Billing close: the "Mark billed" overlay (billing_close.preview() + history), or None.
+        self._billing_card = None
         # Upwork push: upwork_push.status_view() + extension folder, or None.
         self._upwork_status = None
         self._view = "dashboard"  # "dashboard" | "settings" | "assistant"
@@ -372,6 +385,11 @@ class DashboardPanelController:
     def set_gusto_card(self, card):
         """Overlay after a manual push: {"status": running|success|error, title, detail, issues}."""
         self._gusto_card = dict(card) if card else None
+
+    def set_billing_card(self, card):
+        """Overlay for closing a billing period: a billing_close.preview() dict plus
+        `history` (lines), `gusto_note`, `message`; or None."""
+        self._billing_card = dict(card) if card else None
 
     def set_callbacks(self, callbacks):
         """Set action callbacks for dashboard buttons/menu items."""
@@ -847,6 +865,8 @@ class DashboardPanelController:
 
                     if billing_type == 'hourly_with_cap' and _cap_reached_label(project):
                         height += 14
+                    if self._billing_line_html(name, project):
+                        height += 14
                     if self._gusto_pushed_html(name):
                         height += 28 if (self._gusto_status or {}).get("held_hours") else 14
                 else:
@@ -1040,6 +1060,7 @@ class DashboardPanelController:
                     {non_billable_html}
                     {carryover_html}
                     {cap_html}
+                    {self._billing_line_html(name, p)}
                     {self._gusto_pushed_html(name)}
                     {self._upwork_line_html(name)}
                 </div>"""
@@ -1160,6 +1181,8 @@ class DashboardPanelController:
             for p in self._exportable_projects:
                 lbd = p.get('last_billed_date') or ''
                 lbd_attr = f' data-last-billed="{_esc(lbd)}"' if lbd else ''
+                if lbd and p.get('unbilled_start'):
+                    lbd_attr += f' data-unbilled-start="{_esc(p["unbilled_start"])}"'
                 cap_fill_date = p.get('cap_fill_date') or ''
                 cap_fill_attr = f' data-cap-fill-date="{_esc(cap_fill_date)}"' if cap_fill_date else ''
                 stripe_customer_id = p.get('stripe_customer_id') or ''
@@ -1237,6 +1260,7 @@ class DashboardPanelController:
         ytd_label = _short_range(_ytd_start, _ytd_end)
         stripe_state_html = self._render_stripe_invoice_state_html()
         gusto_card_html = self._render_gusto_card_html()
+        billing_card_html = self._render_billing_card_html()
         gusto_status = self._gusto_status or {}
         gusto_badge_html = ""
         gusto_option_html = ""
@@ -1915,6 +1939,54 @@ html, body {{
     top: -1px;
 }}
 
+.billing-link {{
+    color: #58a6ff;
+    cursor: pointer;
+}}
+
+.billing-link.warn {{
+    color: #f0883e;
+}}
+
+.billing-card-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 11px;
+    color: #8b949e;
+}}
+
+.billing-card-row input,
+.billing-card-row select {{
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 6px;
+    background: rgba(255,255,255,0.06);
+    color: #c9d1d9;
+    font-size: 11px;
+    color-scheme: dark;
+}}
+
+.billing-card-check {{
+    display: block;
+    margin-top: 8px;
+    font-size: 11px;
+    color: #8b949e;
+}}
+
+.billing-card-history {{
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 11px;
+    color: #6e7681;
+    text-align: left;
+}}
+
 .gusto-card-issue {{
     font-size: 11px;
     color: #f0883e;
@@ -2476,6 +2548,7 @@ html, body {{
 </div>
 {stripe_state_html}
 {gusto_card_html}
+{billing_card_html}
 <div class="stripe-state-overlay" id="stripeInlineLoading" style="display:none;">
     <div class="stripe-state-card">
         <div class="stripe-state-title">Creating draft invoice…</div>
@@ -2500,6 +2573,41 @@ html, body {{
         if (handler && typeof handler.postMessage === 'function') {{
             handler.postMessage(message);
         }}
+    }}
+
+    function billingOpen(el) {{
+        if (!el) return;
+        postAction('billing:open ' + JSON.stringify({{
+            project: el.getAttribute('data-project'),
+            replace_last: el.getAttribute('data-replace') === '1'
+        }}));
+    }}
+
+    function billingPayload() {{
+        var card = document.getElementById('billingCard');
+        if (!card) return null;
+        var replace = document.getElementById('billingReplace');
+        var destination = document.getElementById('billingDestination');
+        var note = document.getElementById('billingNote');
+        return {{
+            project: card.getAttribute('data-project'),
+            cutoff: document.getElementById('billingCutoff').value,
+            replace_last: !!(replace && replace.checked),
+            destination: destination ? destination.value : '',
+            note: note ? note.value : ''
+        }};
+    }}
+
+    function billingPreview(useProposal) {{
+        var payload = billingPayload();
+        if (!payload) return;
+        if (useProposal) payload.cutoff = '';
+        postAction('billing:preview ' + JSON.stringify(payload));
+    }}
+
+    function billingConfirm() {{
+        var payload = billingPayload();
+        if (payload) postAction('billing:confirm ' + JSON.stringify(payload));
     }}
 
     function copyDescription(el) {{
@@ -2721,7 +2829,7 @@ html, body {{
         var lbdNameSpan = lbdBtn ? lbdBtn.querySelector('.export-preset-name') : null;
         if (lbdBtn && lbdRangeSpan) {{
             if (lbd) {{
-                var lbdStart = addDays(lbd, 1);
+                var lbdStart = btn.getAttribute('data-unbilled-start') || addDays(lbd, 1);
                 var menu = document.getElementById('exportMenu');
                 var today = menu ? menu.getAttribute('data-today') : null;
                 var lbdEnd = capFillDate || today;
@@ -2985,7 +3093,7 @@ html, body {{
         var lbdNameSpan = lbdBtn ? lbdBtn.querySelector('.export-preset-name') : null;
         if (lbdBtn && lbdRangeSpan) {{
             if (lbd) {{
-                var lbdStart = addDays(lbd, 1);
+                var lbdStart = btn.getAttribute('data-unbilled-start') || addDays(lbd, 1);
                 var menu = document.getElementById('invoiceMenu');
                 var today = menu ? menu.getAttribute('data-today') : null;
                 var lbdEnd = capFillDate || today;
@@ -3323,6 +3431,128 @@ html, body {{
         cls = "carryover warn" if status.get("held_alert") else "carryover"
         held = "".join(f" \u00b7 {_esc(text)}" for text in status.get("held") or [])
         return f'<div class="{cls}">↳ {_esc(status.get("pushed_line") or "")}{held}</div>'
+
+    def _billing_line_html(self, project_name, project, now=None):
+        """Sub-line under a capped project's bar: where it is billed through.
+
+        "Mark billed" is offered only when there is a period to bill: the cap
+        is filled (and, for the Gusto project, Gusto holds the cap), or the
+        billing cycle has reached its end. Mid-period the line is plain text
+        with a quiet "Edit" link that reopens the last closed period."""
+        from datetime import datetime
+        from preferences import load_preferences
+        import billing_close
+        import billing_log
+
+        prefs = load_preferences()
+        defn = (prefs.get('projects') or {}).get(project_name) or {}
+        if defn.get('billing_type') != 'hourly_with_cap' or not defn.get('last_billed_date'):
+            return ""
+        cutoff = billing_log.cutoff_for(project_name, defn['last_billed_date'])
+        if cutoff is None:
+            return ""
+        text = f'↳ billed through {_esc(billing_log.describe_cutoff(cutoff))}'
+        name_attr = f'data-project="{_esc(project_name)}"'
+        capped = bool((project.get('cap_reached') or {}).get('at'))
+        gusto = self._gusto_status or {}
+        if capped and gusto.get("configured") and gusto.get("project") == project_name:
+            capped = bool(gusto.get("cycle_filled"))
+        if capped:
+            link = (f'<span class="billing-link warn" {name_attr} onclick="billingOpen(this)">'
+                    f'Cap filled: mark billed…</span>')
+        elif billing_close.cycle_ended(prefs, project_name, now or datetime.now()):
+            link = f'<span class="billing-link" {name_attr} onclick="billingOpen(this)">Mark billed…</span>'
+        elif (billing_log.latest_period(project_name) or {}).get("start"):
+            link = (f'<span class="billing-link" {name_attr} data-replace="1" '
+                    f'onclick="billingOpen(this)">Edit</span>')
+        else:
+            return f'<div class="carryover">{text}</div>'
+        return f'<div class="carryover">{text} · {link}</div>'
+
+    def _render_billing_card_html(self):
+        """Overlay for closing a billing period: editable cutoff, what it bills, confirm."""
+        card = self._billing_card or {}
+        if not card.get("project"):
+            return ""
+        project = _esc(card["project"])
+        if card.get("done"):
+            return f"""
+        <div class="stripe-state-overlay">
+            <div class="stripe-state-card success">
+                <div class="stripe-state-title">{project} marked billed</div>
+                <div class="stripe-state-detail">{_esc(card.get("message") or "")}</div>
+                <div class="stripe-state-actions">
+                    <button class="stripe-state-btn secondary" onclick="postAction('billing:dismiss')">Done</button>
+                </div>
+            </div>
+        </div>"""
+        if card.get("fatal"):
+            return f"""
+        <div class="stripe-state-overlay">
+            <div class="stripe-state-card error">
+                <div class="stripe-state-title">Can't mark {project} billed</div>
+                <div class="stripe-state-detail">{_esc(card.get("fatal"))}</div>
+                <div class="stripe-state-actions">
+                    <button class="stripe-state-btn secondary" onclick="postAction('billing:dismiss')">Close</button>
+                </div>
+            </div>
+        </div>"""
+        cutoff_value = _esc(str(card.get("cutoff") or "")[:16])
+        error_html = (f'<div class="gusto-card-issue">&#9888; {_esc(card["error"])}</div>'
+                      if card.get("error") else "")
+        gusto_html = (f'<div class="stripe-state-note">{_esc(card["gusto_note"])}</div>'
+                      if card.get("gusto_note") else "")
+        cap_btn = ""
+        if card.get("cap_at") and not card.get("at_cap"):
+            cap_btn = ('<button class="stripe-state-btn secondary" onclick="billingPreview(true)">'
+                       'Bill to cap</button>')
+        options = "".join(
+            f'<option value="{value}"{" selected" if card.get("destination") == value else ""}>{label}</option>'
+            for value, label in (("gusto", "Gusto"), ("invoice", "Invoice"), ("upwork", "Upwork"), ("other", "Other"))
+        )
+        replace_html = ""
+        if card.get("can_replace"):
+            checked = " checked" if card.get("replaces") else ""
+            replace_html = (
+                f'<label class="billing-card-check"><input type="checkbox" id="billingReplace"{checked} '
+                f'onchange="billingPreview(false)"> Correct the last period instead '
+                f'({_esc(card.get("last_period") or "")})</label>'
+            )
+        history = card.get("history") or []
+        history_html = ""
+        if history:
+            lines = "".join(f"<div>{_esc(line)}</div>" for line in history)
+            history_html = f'<div class="billing-card-history"><div>Billed periods</div>{lines}</div>'
+        confirm_attr = " disabled" if card.get("error") else ""
+        return f"""
+        <div class="stripe-state-overlay">
+            <div class="stripe-state-card" id="billingCard" data-project="{project}">
+                <div class="stripe-state-title">Mark {project} billed</div>
+                <div class="stripe-state-detail">Period from {_esc(card.get("start_label") or "")}</div>
+                <div class="billing-card-row">
+                    <span>Billed through</span>
+                    <input type="datetime-local" id="billingCutoff" value="{cutoff_value}" onchange="billingPreview(false)">
+                </div>
+                <div class="stripe-state-detail">{_esc(card.get("summary") or "")}</div>
+                {error_html}
+                {gusto_html}
+                <div class="billing-card-row">
+                    <span>Billed via</span>
+                    <select id="billingDestination">{options}</select>
+                </div>
+                <div class="billing-card-row">
+                    <span>Note</span>
+                    <input type="text" id="billingNote" value="{_esc(card.get("note") or "")}" placeholder="optional">
+                </div>
+                {replace_html}
+                <div class="stripe-state-actions">
+                    {cap_btn}
+                    <button class="stripe-state-btn"{confirm_attr} onclick="billingConfirm()">Mark billed</button>
+                    <button class="stripe-state-btn secondary" onclick="postAction('billing:dismiss')">Cancel</button>
+                </div>
+                {history_html}
+            </div>
+        </div>"""
 
     def _render_gusto_card_html(self):
         """Overlay for a manual Gusto push: in progress, then the result."""

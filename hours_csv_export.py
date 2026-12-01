@@ -167,14 +167,30 @@ def get_project_entries_for_range(project_id, project_name, start_d, end_d):
 
     entries = get_entries_for_range(start_dt, end_dt)
 
-    project_entries = [
+    project_entries = _clip_at_billing_cutoff(project_name, start_d, [
         e for e in entries
         if str(e.get("project_id")) == str(project_id)
-    ]
+    ])
     if not project_entries:
         range_label = _format_range_label(start_d, end_d)
         raise RuntimeError(f"No entries found for {project_name} ({range_label})")
     return project_entries
+
+
+def _clip_at_billing_cutoff(project_name, start_d, entries):
+    """A range that starts on the day a capped project's billing cutoff fell
+    inside starts at the cutoff: that day's earlier time is already billed."""
+    import billing_log
+    from preferences import load_preferences
+    from toggl_data import clip_entries
+
+    defn = (load_preferences().get("projects") or {}).get(project_name) or {}
+    if defn.get("billing_type") != "hourly_with_cap" or not defn.get("last_billed_date"):
+        return entries
+    cutoff = billing_log.cutoff_for(project_name, defn["last_billed_date"])
+    if cutoff and billing_log.is_midday(cutoff) and cutoff.astimezone().date() == start_d:
+        return clip_entries(entries, not_before=cutoff)
+    return entries
 
 
 def _format_range_label(start_d, end_d):

@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
+import billing_log  # noqa: E402
 import mcp_write  # noqa: E402
 import toggl_data  # noqa: E402
 import upwork_push  # noqa: E402
@@ -105,6 +106,7 @@ _MONEY_KEYS = frozenset({
     "rev_share_amount", "projected_variable", "daily_average", "capped_ceiling",
     "current_total", "fixed_earnings_so_far", "lbd_current_earnings",
     "lbd_projected_earnings", "variable_earnings", "rev_share", "rev_share_so_far",
+    "amount_billed",
 })
 # Dicts whose *values* are all dollars, keyed by project or month.
 _MONEY_VALUE_DICTS = frozenset({"retainer_hourly_rates", "monthly_rev_share"})
@@ -434,7 +436,13 @@ def describe_rule(name: str, defn: Dict[str, Any]) -> str:
         if lbd:
             try:
                 start, end = toggl_data.get_lbd_billing_cycle_bounds(lbd)
-                s += f"; unbilled since {lbd}, billing cycle {start.isoformat()} to {end.isoformat()}"
+                cutoff = billing_log.cutoff_for(name, lbd)
+                if cutoff is not None and billing_log.is_midday(cutoff):
+                    since = cutoff.astimezone().strftime("%Y-%m-%d %H:%M")
+                    s += (f"; billed through {since} (the cap filled mid-day; later time counts "
+                          f"toward the next period), billing cycle {since} to {end.isoformat()}")
+                else:
+                    s += f"; unbilled since {lbd}, billing cycle {start.isoformat()} to {end.isoformat()}"
             except ValueError:
                 s += f"; last billed {lbd}"
         else:
@@ -505,6 +513,54 @@ def build_project_rules() -> Dict[str, Any]:
         payload["rules_plain_english"] = ["(hidden: anonymization is on)"]
         payload = _maybe_anonymize(prefs, payload)
     return payload
+
+
+def build_billing_periods(project: Optional[str] = None) -> Dict[str, Any]:
+    """The billing log: every closed period per capped project. Local file only."""
+    prefs = load_preferences()
+    _require_enabled(prefs)
+    anonymize = bool(prefs.get("mcp_anonymize", False))
+    projects_config = prefs.get("projects", {}) or {}
+    log = billing_log.load_log()
+    names = [n for n, d in projects_config.items()
+             if isinstance(d, dict) and d.get("billing_type") == "hourly_with_cap"]
+    names += [n for n in log.get("projects", {}) if n not in names]
+    if project:
+        wanted = project.strip().casefold()
+        names = [n for n in names if n.casefold() == wanted]
+        if not names:
+            raise ValueError(f"No capped project named {project!r}.")
+    out: Dict[str, Any] = {}
+    for name in names:
+        defn = projects_config.get(name) or {}
+        cutoff = billing_log.cutoff_for(name, defn.get("last_billed_date"), log)
+        rows = []
+        for record in billing_log.periods(name, log):
+            row = {k: record.get(k) for k in (
+                "id", "start", "billed_through", "hours_billed", "cap_hours", "hourly_rate",
+                "over_cap_hours", "destination", "source", "supersedes", "closed_at")}
+            if record.get("hours_billed") is not None and record.get("hourly_rate") is not None:
+                row["amount_billed"] = round(record["hours_billed"] * record["hourly_rate"], 2)
+            if not anonymize:
+                row["note"] = record.get("note") or ""
+                row["reference"] = record.get("reference") or ""
+                row["summary"] = billing_log.describe_period(record)
+            rows.append(row)
+        out[name] = {
+            "last_billed_date": defn.get("last_billed_date"),
+            "billed_through": cutoff.isoformat(timespec="minutes") if cutoff else None,
+            "periods": rows,
+        }
+    payload = {
+        "today_date": _today().isoformat(),
+        "projects": out,
+        "note": (
+            "billed_through is where the project's unbilled time starts; time after it counts "
+            "toward the next period. Periods are closed in the dashboard (Mark billed), not here."
+        ),
+        "data_as_of": datetime.now().astimezone().isoformat(timespec="minutes"),
+    }
+    return _maybe_anonymize(prefs, payload)
 
 
 def build_time_entries(start: str, end: str, project: Optional[str] = None) -> Dict[str, Any]:
@@ -786,6 +842,18 @@ def get_projection() -> Dict[str, Any]:
 def get_project_rules() -> Dict[str, Any]:
     """Billing rules per project (hourly / capped / fixed monthly, caps, targets, last billed date), rev share, vacation settings, plus a plain-English rendering of each rule."""
     return _run(build_project_rules)
+
+
+@mcp.tool(annotations=ToolAnnotations(title='Billing periods', read_only_hint=True))
+def get_billing_periods(project: Optional[str] = None) -> Dict[str, Any]:
+    """The billing log for capped hourly projects: each closed billing period
+    (start, the timestamp it was billed through, hours billed, cap and rate at
+    the time, hours over the cap, where it was billed) and `billed_through`,
+    where unbilled time currently starts. A cutoff can fall inside a day when
+    the cap filled mid-day; time after it belongs to the next period. Read
+    only: periods are closed by the user in the dashboard. Optional `project`
+    filters to one project by name."""
+    return _run(build_billing_periods, project)
 
 
 @mcp.tool(annotations=ToolAnnotations(title='List time entries', read_only_hint=True))

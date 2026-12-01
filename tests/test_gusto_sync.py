@@ -1160,3 +1160,59 @@ def test_preview_lines_are_what_the_cli_prints():
     assert "  2026-11-01  09:00-15:00  6.00h  [backfill of Fri Oct 23]\n      FOR 10/23: db work" in lines
     assert lines[-1] == g.describe_result(summary)
     assert g.preview_lines({"error": "Log in to Gusto first."}) == ["Log in to Gusto first."]
+
+
+# --- a billing cutoff inside a day (the cap filled mid-day) -------------------------
+
+def test_cycle_starting_inside_a_day_carries_the_rest_of_that_day(monkeypatch, tmp_path):
+    import billing_log
+
+    monkeypatch.setattr(billing_log, "LOG_FILE", tmp_path / "billing_periods.json")
+    acme = {"billing_type": "hourly_with_cap", "hourly_rate": 100, "cap_hours": 3,
+            "last_billed_date": "2026-10-31"}
+    prefs = {**PREFS, "gusto_backfill_unworked_days": True, "projects": {"Acme": acme}}
+    entries = [
+        _entry(1, _local(2026, 11, 25, 13), 120, "radar"),
+        _entry(2, _local(2026, 11, 25, 15), 120, "tiles"),   # the 3h cap fills at 16:00
+        _entry(3, _local(2026, 11, 30, 10), 60, "alerts"),
+    ]
+
+    def run(prefs, state, now, existing=()):
+        session = FakeSession(existing=existing)
+        return session, g.run_sync(
+            prefs, state, now=now, window=(date(2026, 11, 1), now.date() - timedelta(days=1)),
+            session_factory=_factory(session),
+            entries_provider=lambda start, end: [e for e in entries
+                                                 if start <= g.entry_bounds(e)[0].date() <= end],
+            projects_provider=lambda: {PROJECT_ID: {"name": "Acme"}})
+
+    # November, while the month is open: the cap fills at 16:00 and the tail is held.
+    first, (state, summary) = run(prefs, {"pushed": {}}, datetime(2026, 11, 27, 13, 0))
+    assert _shifts(first) == [("2026-11-25", "13:00", 2.0, "radar"), ("2026-11-25", "15:00", 1.0, "tiles")]
+    assert summary["held"] == [{"month": "2026-11", "hours": 1.0, "entries": 1, "room": 0.0}]
+    november = _as_gusto(first)
+
+    # The period is closed at the moment the cap filled; the date mirror is that day.
+    cutoff = _local(2026, 11, 25, 16)
+    billing_log.append_period("Acme", cutoff, start=_local(2026, 11, 1, 0), hours_billed=3, cap_hours=3)
+    closed = {**prefs, "projects": {"Acme": {**acme, "last_billed_date": "2026-11-25"}}}
+    cycle = g.billing_cycle(closed)
+    assert cycle == (date(2026, 11, 25), date(2026, 12, 31)) and cycle.cutoff == cutoff
+    assert g.period_key(date(2026, 11, 25), cycle, at=_local(2026, 11, 25, 15)) == "2026-11"
+    assert g.period_key(date(2026, 11, 25), cycle, at=cutoff) == "2026-11-25..2026-12-31"
+    assert g.period_key(date(2026, 11, 25), cycle) == "2026-11"
+    # November's billed shifts do not use the new period's cap.
+    assert g.pushed_hours_by_month(state, cycle) == {"2026-11": 3.0}
+    assert g.gusto_hours_by_month(november, cycle) == {"2026-11": 3.0}
+    assert not g.cycle_filled(state, 3, datetime(2026, 12, 2, 10), cycle)
+
+    # December: the held tail and Nov 30 carry into the new period, on an unworked day.
+    second, (state, summary) = run(closed, state, datetime(2026, 12, 2, 10, 0), existing=november)
+    assert _shifts(second) == [("2026-12-01", "09:00", 2.0, "FOR 11/25: tiles\n\nFOR 11/30: alerts")]
+    assert summary["held"] == [] and summary["issues"] == []
+    assert g.pushed_hours_by_month(state, cycle) == {"2026-11": 3.0, "2026-11-25..2026-12-31": 2.0}
+
+    # With only the date (no log) the cutoff is the end of Nov 25: its tail stays November's surplus.
+    billing_log.LOG_FILE.unlink()
+    assert g.billing_cycle(closed).cutoff is None
+    assert g.billing_cycle(closed) == (date(2026, 11, 26), date(2026, 12, 31))

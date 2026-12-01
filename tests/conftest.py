@@ -2,6 +2,7 @@
 
 import pytest
 
+import billing_log
 import toggl_data
 
 
@@ -18,3 +19,9 @@ def _hermetic_billable_policy(monkeypatch):
     monkeypatch.setattr(toggl_data, "_workspaces_without_billable_entries", lambda today=None: set())
     yield
     toggl_data.reset_billable_policy()
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_billing_log(monkeypatch, tmp_path):
+    """Keep the billing log off the real Application Support folder."""
+    monkeypatch.setattr(billing_log, "LOG_FILE", tmp_path / "billing_periods.json")

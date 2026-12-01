@@ -200,7 +200,7 @@ def test_registered_tools_and_prompt():
     assert tool_names == {
         "get_overview", "get_month_status", "get_projection",
         "get_project_rules", "get_time_entries", "get_data_freshness", "get_upwork_push",
-        "get_gusto_hours", "log_time", "update_entry", "delete_entry",
+        "get_gusto_hours", "get_billing_periods", "log_time", "update_entry", "delete_entry",
     }
     assert {p.name for p in S.mcp._prompt_manager.list_prompts()} == {"progress_checkin"}
 

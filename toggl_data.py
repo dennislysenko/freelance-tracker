@@ -1051,11 +1051,69 @@ def compute_lbd_cap_fill_date(project_name, last_billed_date, cap_hours, project
     return _calculate_cap_fill_date(hours_by_day, cap_hours)
 
 
+def clip_entries(entries, not_before=None, not_after=None):
+    """Entries cut down to the time between two moments (either may be None).
+
+    An entry that straddles a bound is returned as a copy holding only the
+    part inside, so a billing cutoff in the middle of an entry splits its
+    hours between two periods. Entries wholly outside are dropped. Toggl and
+    the cache are never changed.
+    """
+    kept = []
+    for e in entries:
+        duration = e.get('duration', 0) or 0
+        if duration <= 0 or not e.get('start'):
+            continue
+        start = datetime.fromisoformat(e['start'].replace('Z', '+00:00'))
+        stop = start + timedelta(seconds=duration)
+        new_start = max(start, not_before) if not_before else start
+        new_stop = min(stop, not_after) if not_after else stop
+        if new_stop <= new_start:
+            continue
+        if new_start == start and new_stop == stop:
+            kept.append(e)
+            continue
+        clipped = dict(e)
+        clipped['start'] = new_start.astimezone(start.tzinfo).isoformat()
+        clipped['stop'] = new_stop.astimezone(start.tzinfo).isoformat()
+        clipped['duration'] = int(round((new_stop - new_start).total_seconds()))
+        clipped['clipped'] = True
+        kept.append(clipped)
+    return kept
+
+
+def get_billing_cutoff(project_name, last_billed_date):
+    """Where a project's unbilled time starts, as an aware datetime.
+
+    The billing log's timestamp while it mirrors `last_billed_date` (so a
+    cutoff can fall inside a day), else local midnight after that date.
+    """
+    import billing_log
+
+    if isinstance(last_billed_date, datetime):
+        last_billed_date = last_billed_date.date()
+    return billing_log.cutoff_for(project_name, last_billed_date)
+
+
+def get_unbilled_start_day(project_name, last_billed_date):
+    """The first local day that can hold unbilled time: the cutoff's own day
+    when it falls inside a day, else the day after `last_billed_date`."""
+    cutoff = get_billing_cutoff(project_name, last_billed_date)
+    if cutoff is None:
+        return last_billed_date + timedelta(days=1)
+    return cutoff.astimezone().date()
+
+
 def _lbd_all_entries(project_name, last_billed_date, projects_map):
-    """Finished entries on a project since its last billed date, billable or not."""
-    return [e for e in get_entries_since_date(last_billed_date + timedelta(days=1))
-            if (projects_map.get(str(e.get('project_id')), {}).get('name') == project_name
-                and e.get('duration', 0) > 0)]
+    """Finished entries on a project since its billing cutoff, billable or not.
+
+    An entry that straddles the cutoff counts only its part after it."""
+    cutoff = get_billing_cutoff(project_name, last_billed_date)
+    start_day = cutoff.astimezone().date() if cutoff else last_billed_date + timedelta(days=1)
+    entries = [e for e in get_entries_since_date(start_day)
+               if (projects_map.get(str(e.get('project_id')), {}).get('name') == project_name
+                   and e.get('duration', 0) > 0)]
+    return clip_entries(entries, not_before=cutoff) if cutoff else entries
 
 
 def _lbd_entries(project_name, last_billed_date, projects_map):
@@ -1426,7 +1484,8 @@ def _get_manual_refresh_ranges(today=None):
         last_billed_date = defn.get('last_billed_date')
         if last_billed_date:
             try:
-                start_date = datetime.strptime(last_billed_date, '%Y-%m-%d').date() + timedelta(days=1)
+                start_date = get_unbilled_start_day(
+                    project_name, datetime.strptime(last_billed_date, '%Y-%m-%d').date())
             except ValueError:
                 continue
             ranges.append((

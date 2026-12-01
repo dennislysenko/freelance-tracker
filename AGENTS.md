@@ -68,6 +68,8 @@ Current API usage per operation:
 
 **Gusto rule:** `gusto_client.py` must only ever drive a **visible** Chrome window (never headless) and never try to get past Gusto's Cloudflare check; never enter passwords or approve passkeys; never save Gusto request headers/cookies to disk. Tests must use fake sessions, never real Gusto. Don't submit test shifts: the only real writes are the user's own Toggl hours. When Gusto's API changes, use the `gusto-recapture` skill.
 
+**Billing periods:** closing a period (dashboard "Mark billed") and `get_billing_periods` cost 0 Toggl calls: the preview reads the day cache and the log is a local file. Never edit a log record in place; append one that `supersedes` it. `last_billed_date` must stay the mirror of the latest cutoff (`billing_log.mirror_date`), so code that fetches unbilled entries goes through `toggl_data.get_billing_cutoff` / `_lbd_all_entries`, not `last_billed_date + 1`.
+
 **Cache TTLs:**
 - Projects: 24 hours (`cache_ttl_projects`)
 - Today's entries: 30 minutes (`cache_ttl_today`)
@@ -133,6 +135,8 @@ rm -rf ~/Library/Caches/TogglMenuBar/*    # Clear cache
 - `toggl_earnings.py` - CLI version
 - `preferences.py` - Settings
 - `preferences_window.py` - Native preferences UI
+- `billing_log.py` - Append-only log of billing periods per capped project (cutoff timestamps); `last_billed_date` is its date-only mirror
+- `billing_close.py` - Preview and write behind the dashboard's "Mark billed" step
 - `pacing.py` - Pure monthly pacing decision tree shared by the dashboard bars and the MCP server
 - `mcp_server.py` - stdio MCP server for agents (Claude Code, Codex); reads run the data layer in cache-only mode and never call Toggl
 - `mcp_write.py` - Agent write path: log/update/delete one entry at a time, each previewed and confirmed
@@ -146,6 +150,7 @@ rm -rf ~/Library/Caches/TogglMenuBar/*    # Clear cache
 
 ```
 ~/Library/Application Support/TogglMenuBar/preferences.json  # Settings
+~/Library/Application Support/TogglMenuBar/billing_periods.json  # Billing periods log
 ~/Library/Caches/TogglMenuBar/                               # Cache
 ~/Library/Logs/freelancetracker-*.log                        # Logs
 ```
