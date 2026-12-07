@@ -281,7 +281,8 @@ def status_view(prefs, state, now=None, running=False):
     if last:
         last_text = (
             f"Pushed {last.get('pushed', 0)} shifts ({last.get('hours', 0):.2f}h) "
-            f"for {_short(last['start'])}\u2013{_short(last['end'])}"
+            + (f"on {_day_span(last['pushed_days'])}" if last.get("pushed_days")
+               else f"for {_short(last['start'])}\u2013{_short(last['end'])}")
             if last.get("pushed") else
             f"Nothing new for {_short(last['start'])}\u2013{_short(last['end'])}"
         )
@@ -1452,6 +1453,15 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
             summary["over_cap_hours"] = round(
                 sum(item["hours"] for item in plan if item.get("over_cap")), 2)
             summary["planned"] = [_jsonable(item) for item in plan]
+            # What the label names: the days the new shifts are on, and the
+            # work days behind any backfilled ones. Not the window looked at.
+            summary["backfill_work_days"] = sorted({item["day"] for item in plan if item.get("pieces")})
+            pushed_days = []
+            if dry_run:
+                pushed_days = [item["day"] for item in plan
+                               if not is_adopted(item) and not item.get("pieces")]
+                pushed_days += [shift["day"] for shift in day_shifts]
+                summary["pushed_days"] = sorted(set(pushed_days))
             if not dry_run:
                 def add(start_at, stop_at, note, day_iso):
                     """Add one shift; its id, or None if Gusto refused it."""
@@ -1489,6 +1499,7 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
                         continue
                     shift_id = str(shift_id)
                     summary["pushed"] += 1
+                    pushed_days.append(shift["day"])
                     for cover in shift["covers"]:
                         item = by_key[cover["key"]]
                         if item.get("rest_of"):
@@ -1559,7 +1570,9 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
                     else:
                         summary["pushed"] += 1
                         summary["hours"] += item["hours"]
+                        pushed_days.append(item["day"])
                     persist(state)
+                summary["pushed_days"] = sorted(set(pushed_days))
     except gusto_client.GustoLoginRequired as exc:
         return fail(str(exc), login=True)
     except Exception as exc:
@@ -1572,6 +1585,8 @@ def run_sync(prefs, state, now=None, dry_run=False, window=None,
         state["synced_through"] = max(end.isoformat(), state.get("synced_through") or "")
         state["last_success"] = now.isoformat(timespec="seconds")
         state["last_result"] = {k: summary[k] for k in ("start", "end", "pushed", "hours")}
+        if summary.get("pushed_days"):
+            state["last_result"]["pushed_days"] = [summary["pushed_days"][0], summary["pushed_days"][-1]]
         state["held"] = summary["held"]
         state["last_error"] = None
         state["login_required"] = False
@@ -1662,10 +1677,16 @@ def describe_result(summary):
         return summary["error"]
     if summary.get("empty"):
         return "Nothing to push yet"
+    # The window that was looked at, and the days the shifts are actually on.
     span = f"{_short(summary['start'])}–{_short(summary['end'])}"
+    days = _day_span(summary.get("pushed_days"))
+    where = f"on {days}" if days else f"for {span}"
     extra = ""
     if summary.get("backfill_hours"):
-        extra += f" · {summary['backfill_hours']:g}h of it backfilled onto unworked days (closed-month work)"
+        work = _day_span(summary.get("backfill_work_days"))
+        extra += (f" · {summary['backfill_hours']:g}h of it is {work} work, put on unworked days"
+                  " (its month is closed)" if work else
+                  f" · {summary['backfill_hours']:g}h of it backfilled onto unworked days (closed-month work)")
     if summary.get("backfill_waiting_hours"):
         extra += f" · {summary['backfill_waiting_hours']:g}h waiting for an unworked day"
     if summary.get("dry_run"):
@@ -1674,9 +1695,11 @@ def describe_result(summary):
                   + len(summary.get("backfill_shifts") or []))
         hours = sum(item["hours"] for item in new)
         held = "".join(f" · {held_text(row, summary.get('cap'))}" for row in summary.get("held") or [])
-        return f"Would push {shifts} shifts ({hours:.2f}h) for {span}{extra}{held}"
+        if not shifts:
+            return f"Nothing new to push for {span}{extra}{held}"
+        return f"Would push {shifts} shifts ({hours:.2f}h) {where}{extra}{held}"
     if summary.get("pushed"):
-        text = f"Pushed {summary['pushed']} shifts ({summary['hours']:.2f}h) for {span}"
+        text = f"Pushed {summary['pushed']} shifts ({summary['hours']:.2f}h) {where}"
         if summary.get("over_cap_hours"):
             text += f", {summary['over_cap_hours']:.2f}h of it over the cap"
     else:
@@ -1690,6 +1713,15 @@ def describe_result(summary):
 
 def _short(iso_day):
     return date.fromisoformat(iso_day).strftime("%b %-d")
+
+
+def _day_span(days):
+    """"Dec 1–Dec 6" for a list of ISO days (first to last), "Dec 1" for one day, "" for none."""
+    days = sorted(days or [])
+    if not days:
+        return ""
+    first, last = _short(days[0]), _short(days[-1])
+    return first if first == last else f"{first}–{last}"
 
 
 def default_window(prefs, state, now=None):

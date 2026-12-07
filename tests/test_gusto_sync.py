@@ -1042,7 +1042,8 @@ def test_dry_run_shows_where_everything_goes_in_date_order(capsys, monkeypatch):
     prefs = {**LBD_PREFS, "gusto_backfill_unworked_days": True}
     _, (_, summary) = _run_cycle(prefs, _cycle_entries(), dry_run=True)
     assert g.describe_result(summary).startswith(
-        "Would push 3 shifts (20.00h) for Oct 23\u2013Nov 22 \u00b7 20h of it backfilled onto unworked days (closed-month work)")
+        "Would push 3 shifts (20.00h) on Nov 1\u2013Nov 5 \u00b7 20h of it is Oct 23\u2013Oct 27 work, "
+        "put on unworked days (its month is closed)")
     monkeypatch.setattr(g, "run_sync", lambda *a, **k: (None, summary))
     monkeypatch.setattr(g, "load_state", lambda: {})
     monkeypatch.setattr("preferences.load_preferences", lambda: prefs)
@@ -1211,6 +1212,21 @@ def test_cycle_starting_inside_a_day_carries_the_rest_of_that_day(monkeypatch, t
     assert _shifts(second) == [("2026-12-01", "09:00", 2.0, "FOR 11/25: tiles\n\nFOR 11/30: alerts")]
     assert summary["held"] == [] and summary["issues"] == []
     assert g.pushed_hours_by_month(state, cycle) == {"2026-11": 3.0, "2026-11-25..2026-12-31": 2.0}
+    # The label names the day the shift is on and the work it holds, not the
+    # Nov 1-Dec 1 window that was looked at.
+    assert summary["start"] == "2026-11-01"
+    assert g.describe_result(summary) == (
+        "Pushed 1 shifts (2.00h) on Dec 1 \u00b7 2h of it is Nov 25\u2013Nov 30 work, "
+        "put on unworked days (its month is closed)")
+    assert state["last_result"]["pushed_days"] == ["2026-12-01", "2026-12-01"]
+    assert g.status_view(closed, state, now=datetime(2026, 12, 2, 10, 5))["last_result"] == \
+        "Pushed 1 shifts (2.00h) on Dec 1"
+    # November's own run: shifts on their real dates, one day.
+    assert g.describe_result({"start": "2026-11-01", "end": "2026-11-26", "pushed": 2, "hours": 3.0,
+                              "pushed_days": ["2026-11-25"]}) == "Pushed 2 shifts (3.00h) on Nov 25"
+    # A ledger written before pushed days were recorded still reads as the window.
+    assert g.describe_result({"start": "2026-11-01", "end": "2026-11-26", "pushed": 2, "hours": 3.0}) == \
+        "Pushed 2 shifts (3.00h) for Nov 1\u2013Nov 26"
 
     # With only the date (no log) the cutoff is the end of Nov 25: its tail stays November's surplus.
     billing_log.LOG_FILE.unlink()
