@@ -186,3 +186,31 @@ class TestMarkCalendarStale:
     def test_no_cache_is_a_no_op(self, monkeypatch, tmp_path):
         monkeypatch.setattr(calendar_days_off, "ICS_META_FILE", tmp_path / "missing.json")
         calendar_days_off.mark_calendar_stale()
+
+
+class TestParseMemo:
+    def test_same_feed_is_parsed_once(self, monkeypatch):
+        monkeypatch.setattr(calendar_days_off, "_PARSE_MEMO", {})
+        monkeypatch.setattr(
+            calendar_days_off, "load_integration_settings",
+            lambda: {"GOOGLE_CALENDAR_ICS_URL": "https://example.com/cal.ics"},
+        )
+        feed = {"text": FIXTURE_ICS}
+        monkeypatch.setattr(calendar_days_off, "_load_ics_text", lambda url, force=False: feed["text"])
+        parses = []
+        real = calendar_days_off.get_days_off_dates
+
+        def counting(*args):
+            parses.append(1)
+            return real(*args)
+
+        monkeypatch.setattr(calendar_days_off, "get_days_off_dates", counting)
+        first = get_month_days_off(2026, 7)
+        assert get_month_days_off(2026, 7) == first
+        assert len(parses) == 1
+
+        feed["text"] = FIXTURE_ICS.replace("SUMMARY:OOO afternoon", "SUMMARY:Dentist")
+        changed = get_month_days_off(2026, 7)
+        assert len(parses) == 2
+        assert "2026-07-14" in first["dates"]
+        assert "2026-07-14" not in changed["dates"]

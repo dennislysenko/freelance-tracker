@@ -30,7 +30,7 @@ from upwork_work_diary import build_work_diary_url
 import gusto_sync
 import upwork_bridge
 import upwork_push
-from background_work import on_main_thread
+from background_work import on_main_thread, run_in_background
 from billing_reminders import (
     collect_due_reminders,
     load_reminder_state,
@@ -138,6 +138,10 @@ class FreelanceTrackerApp(rumps.App):
         self._seen_data_change = marker_mtime()
         self._data_observer = None
         self._gusto_running = False
+        # A dashboard refresh loading data on a worker thread; a display update
+        # asked for meanwhile is replayed once it lands (see update_display_async).
+        self._refresh_in_flight = False
+        self._display_dirty = False
         # Upwork push: fresh plans served to the extension, memoised briefly so
         # a run of fills costs one Toggl call, not one per page load.
         self._upwork_fresh = (0.0, None)
@@ -260,11 +264,12 @@ class FreelanceTrackerApp(rumps.App):
             _debug(traceback.format_exc())
 
     def _dashboard_refresh(self):
-        """Called from dashboard Refresh button — update in-place, don't dismiss."""
-        force_refresh_entries()
-        from calendar_days_off import mark_calendar_stale
-        mark_calendar_stale()
-        self.update_display()
+        """Called from dashboard Refresh button — update in-place, don't dismiss.
+
+        Loads on a worker thread (Toggl entries and the days-off calendar can
+        take seconds) while the button shows a spinner.
+        """
+        self.update_display_async(force=True)
 
     def _dashboard_refresh_projects(self):
         """Called from dashboard Projects button — refresh project cache and update in-place."""
@@ -1370,14 +1375,75 @@ class FreelanceTrackerApp(rumps.App):
 
         return calls
 
+    def _compute_display_data(self):
+        """Load everything the title and dashboard show. Safe off the main thread:
+        it touches the data layer only, never AppKit."""
+        next_refresh_calls = self.calculate_api_calls(force_refresh=True)
+        return (
+            get_daily_earnings(),
+            get_weekly_earnings(),
+            get_monthly_earnings(),
+            next_refresh_calls,
+        )
+
     def update_display(self):
         """Update the menu bar title and dashboard data."""
+        if self._refresh_in_flight:
+            # A background refresh is loading the same data right now; running
+            # the data layer twice at once could race on the cache files.
+            self._display_dirty = True
+            return
         try:
-            next_refresh_calls = self.calculate_api_calls(force_refresh=True)
-            daily = get_daily_earnings()
-            weekly = get_weekly_earnings()
-            monthly = get_monthly_earnings()
+            data = self._compute_display_data()
+        except Exception as e:
+            self._show_display_error(e)
+            return
+        self._apply_display_data(data)
 
+    def update_display_async(self, force=False):
+        """Load display data on a worker thread, then render on the main thread.
+
+        `force` first invalidates the visible entry days and marks the days-off
+        calendar stale (the manual Refresh). A second request while one is
+        running is dropped: the running one already covers it.
+        """
+        if self._refresh_in_flight:
+            return
+        self._refresh_in_flight = True
+        self._display_dirty = False
+        if self._dashboard_enabled and self.dashboard is not None:
+            self.dashboard.set_refreshing(True)
+
+        def work():
+            if force:
+                force_refresh_entries()
+                from calendar_days_off import mark_calendar_stale
+                mark_calendar_stale()
+            return self._compute_display_data()
+
+        def finish(succeeded):
+            self._refresh_in_flight = False
+            if self._dashboard_enabled and self.dashboard is not None:
+                self.dashboard.set_refreshing(False, push=False, succeeded=succeeded)
+
+        def done(data):
+            # Only a refresh the user asked for says "Refreshed!".
+            finish(succeeded=force)
+            self._apply_display_data(data)
+            if self._display_dirty:
+                self._display_dirty = False
+                self.update_display()
+
+        def failed(exc):
+            finish(succeeded=False)
+            self._show_display_error(exc)
+
+        run_in_background(work, done, failed, name="dashboard-refresh")
+
+    def _apply_display_data(self, data):
+        """Render loaded data into the title and dashboard (main thread only)."""
+        daily, weekly, monthly, next_refresh_calls = data
+        try:
             self.last_update = datetime.now()
             self.title = f"💰 ${daily['total']:.0f}"
 
@@ -1393,14 +1459,18 @@ class FreelanceTrackerApp(rumps.App):
                 self._update_fallback_menu(daily, weekly, monthly, next_refresh_calls)
 
         except Exception as e:
-            self.title = "💰 Error"
-            _debug(f"Error updating display: {e}")
-            if self._dashboard_enabled and self.dashboard is not None:
-                self.dashboard.set_rate_limited(is_rate_limited())
-                self.dashboard.set_error_message(str(e))
-                self.dashboard.refresh_contents()
-            else:
-                self._show_fallback_error_menu(e)
+            self._show_display_error(e)
+
+    def _show_display_error(self, e):
+        """Show a failed display update in the title and dashboard."""
+        self.title = "💰 Error"
+        _debug(f"Error updating display: {e}")
+        if self._dashboard_enabled and self.dashboard is not None:
+            self.dashboard.set_rate_limited(is_rate_limited())
+            self.dashboard.set_error_message(str(e))
+            self.dashboard.refresh_contents()
+        else:
+            self._show_fallback_error_menu(e)
 
     def _update_fallback_menu(self, daily, weekly, monthly, next_refresh_calls):
         """Render the legacy dropdown menu when the WebKit dashboard is unavailable."""
@@ -1594,7 +1664,7 @@ class FreelanceTrackerApp(rumps.App):
 
     @rumps.timer(1800)
     def auto_refresh(self, _):
-        self.update_display()
+        self.update_display_async()
 
     @rumps.timer(60)
     def check_external_changes(self, _):

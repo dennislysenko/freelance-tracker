@@ -33,7 +33,7 @@ The **WebKit dashboard popover** (`dashboard_panel.py`) is the canonical user in
 - Dashboard shows a rate-limit warning when cached data is being used and an inline retry state when refresh fails
 - Local billing reminders can be configured in Preferences to fire weekly macOS notifications without touching Toggl or Stripe APIs
 - Auto-refresh every 30 minutes
-- Manual refresh available
+- Manual refresh available. Refresh and the 30-minute auto-refresh load data on a worker thread (`update_display_async`), so the popover and menu bar stay responsive; the Refresh button shows a spinner and "Refreshing…" until the data lands, then reads "Refreshed!" for 3 seconds (`REFRESHED_LABEL_SECONDS`; manual refreshes only, not after a failure), and a second click meanwhile is ignored. A display update asked for mid-refresh (e.g. after an MCP write) waits and runs once the refresh lands. The parsed days-off calendar is memoised per feed text so a render does not re-parse it
 
 ### Daily View
 - Today's total earnings and hours

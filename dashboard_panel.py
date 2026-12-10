@@ -5,6 +5,7 @@ the status bar item is clicked - similar to how Claude Usage Tracker works.
 """
 
 import json
+import time
 
 import objc
 from AppKit import (
@@ -12,6 +13,9 @@ from AppKit import (
     NSApplication, NSEventModifierFlagCommand, NSEventModifierFlagShift,
 )
 from WebKit import WKWebView, WKWebViewConfiguration, WKUserContentController
+
+# How long the Refresh button reads "Refreshed!" after a refresh lands.
+REFRESHED_LABEL_SECONDS = 3
 
 
 class EditingWebView(WKWebView):
@@ -331,6 +335,8 @@ class DashboardPanelController:
         self._last_updated_at = None
         self._is_rate_limited = False
         self._error_message = None
+        self._refreshing = False
+        self._refreshed_at = 0.0
         self._message_handler = None
         self._last_measured_height = None
         self._current_panel_height = None
@@ -402,6 +408,27 @@ class DashboardPanelController:
     def set_rate_limited(self, rate_limited):
         """Store whether the latest dashboard data came from rate-limited fallback."""
         self._is_rate_limited = bool(rate_limited)
+
+    def set_refreshing(self, refreshing, push=True, succeeded=False):
+        """Show or clear the Refresh button's loading state.
+
+        Stored so a re-render mid-refresh keeps the spinner; `push` also flips
+        it in the live page without reloading (pass False when a re-render
+        follows anyway). Ending with `succeeded` makes the button read
+        "Refreshed!" for REFRESHED_LABEL_SECONDS, across re-renders.
+        """
+        self._refreshing = bool(refreshing)
+        if self._refreshing:
+            self._refreshed_at = 0.0
+        elif succeeded:
+            self._refreshed_at = time.time()
+        if not push or not self._view_controller or not self._view_controller.webview:
+            return
+        script = f"window.__setRefreshing && window.__setRefreshing({'true' if self._refreshing else 'false'});"
+        try:
+            self._view_controller.webview.evaluateJavaScript_completionHandler_(script, None)
+        except Exception as exc:
+            _debug(f"set_refreshing evaluateJavaScript failed: {exc}")
 
     def set_error_message(self, error_message):
         """Store the latest dashboard refresh error, if any."""
@@ -1139,6 +1166,15 @@ class DashboardPanelController:
         update_time_text = ""
         if self._last_updated_at is not None:
             update_time_text = f"Last updated: {self._last_updated_at.strftime('%I:%M %p')}"
+        refresh_done_ms = 0
+        if not self._refreshing and self._refreshed_at:
+            refresh_done_ms = max(0, int((self._refreshed_at + REFRESHED_LABEL_SECONDS - time.time()) * 1000))
+        if self._refreshing:
+            refresh_loading_class, refresh_label = " is-loading", "Refreshing…"
+        elif refresh_done_ms:
+            refresh_loading_class, refresh_label = " is-done", "Refreshed!"
+        else:
+            refresh_loading_class, refresh_label = "", "Refresh"
         rate_limited_html = ""
         if self._is_rate_limited:
             rate_limited_html = """
@@ -1153,7 +1189,7 @@ class DashboardPanelController:
                     <div class="status-title">Refresh failed. Showing last successful data.</div>
                     <div class="status-detail">{_esc(self._error_message)}</div>
                 </div>
-                <button class="inline-action-btn" onclick="postAction('refresh')">Retry</button>
+                <button class="inline-action-btn" onclick="startRefresh()">Retry</button>
             </div>"""
 
         # Compute preset date ranges (Python-side so JS doesn't have to)
@@ -1763,6 +1799,35 @@ html, body {{
     font: inherit;
     cursor: pointer;
     -webkit-appearance: none;
+}}
+
+.refresh-spinner {{
+    display: none;
+    width: 10px;
+    height: 10px;
+    margin-right: 6px;
+    vertical-align: -1px;
+    border: 1.5px solid rgba(255,255,255,0.25);
+    border-top-color: rgba(255,255,255,0.85);
+    border-radius: 50%;
+    animation: refresh-spin 0.8s linear infinite;
+}}
+
+.refresh-primary.is-loading {{
+    cursor: default;
+    opacity: 0.75;
+}}
+
+.refresh-primary.is-done {{
+    color: #5fd38a;
+}}
+
+.refresh-primary.is-loading .refresh-spinner {{
+    display: inline-block;
+}}
+
+@keyframes refresh-spin {{
+    to {{ transform: rotate(360deg); }}
 }}
 
 .refresh-primary:hover,
@@ -2394,7 +2459,7 @@ html, body {{
         <div class="actions">
             <div class="refresh-group" id="refreshGroup">
                 <div class="action-btn refresh-toggle split-action">
-                    <button class="refresh-primary" onclick="postAction('refresh')">Refresh</button>
+                    <button class="refresh-primary{refresh_loading_class}" id="refreshPrimary" data-done-ms="{refresh_done_ms}" onclick="startRefresh()"><span class="refresh-spinner" aria-hidden="true"></span><span class="refresh-label">{refresh_label}</span></button>
                     <button class="refresh-arrow" onclick="toggleRefreshMenu(event)" aria-label="Refresh options">▴</button>
                 </div>
                 <div class="refresh-menu" id="refreshMenu">
@@ -3195,8 +3260,41 @@ html, body {{
         group.classList.toggle('open');
     }}
 
+    function setRefreshing(on) {{
+        var btn = document.getElementById('refreshPrimary');
+        if (!btn) return;
+        btn.classList.toggle('is-loading', !!on);
+        if (on) btn.classList.remove('is-done');
+        var label = btn.querySelector('.refresh-label');
+        if (label) label.textContent = on ? 'Refreshing…' : 'Refresh';
+    }}
+    window.__setRefreshing = setRefreshing;
+
+    (function revertRefreshedLabel() {{
+        var btn = document.getElementById('refreshPrimary');
+        var ms = btn ? parseInt(btn.getAttribute('data-done-ms') || '0', 10) : 0;
+        if (!(ms > 0)) return;
+        setTimeout(function () {{
+            if (btn.classList.contains('is-loading')) return;
+            btn.classList.remove('is-done');
+            var label = btn.querySelector('.refresh-label');
+            if (label) label.textContent = 'Refresh';
+        }}, ms);
+    }})();
+
+    function startRefresh() {{
+        var btn = document.getElementById('refreshPrimary');
+        if (btn && btn.classList.contains('is-loading')) return;
+        setRefreshing(true);
+        postAction('refresh');
+    }}
+
     function runRefreshAction(action) {{
         closeRefreshMenu();
+        if (action === 'refresh') {{
+            startRefresh();
+            return;
+        }}
         postAction(action);
     }}
 

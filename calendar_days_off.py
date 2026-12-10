@@ -38,6 +38,11 @@ MIN_TIMED_EVENT_HOURS = 4
 ICS_CACHE_FILE = CACHE_DIR / "days_off_calendar.ics"
 ICS_META_FILE = CACHE_DIR / "days_off_calendar_meta.json"
 
+# Parsing a large feed takes most of a second and the projection asks for the
+# same month on every render, so remember recent answers per feed text.
+_PARSE_MEMO = {}
+_PARSE_MEMO_MAX = 8
+
 
 def _load_ics_text(url, force=False):
     """Return the ICS feed text, honoring the TTL cache. None if unavailable.
@@ -205,7 +210,14 @@ def get_month_days_off(year, month, prefs=None):
 
     first = date(year, month, 1)
     last = date(year, month, _calendar.monthrange(year, month)[1])
-    dates = get_days_off_dates(first, last, keywords, ics_text)
+    memo_key = (hash(ics_text), len(ics_text), first, last, tuple(keywords))
+    if memo_key in _PARSE_MEMO:
+        dates = _PARSE_MEMO[memo_key]
+    else:
+        dates = get_days_off_dates(first, last, keywords, ics_text)
+        if len(_PARSE_MEMO) >= _PARSE_MEMO_MAX:
+            _PARSE_MEMO.clear()
+        _PARSE_MEMO[memo_key] = dates
     if dates is None:
         return static_result
 
