@@ -4,16 +4,19 @@ Reads the user's Google Calendar through its secret iCal URL
 (Google Calendar → Settings → "Secret address in iCal format", stored as
 GOOGLE_CALENDAR_ICS_URL in the app-local .env) and finds the business days
 in a month that are blocked off by events whose titles match the configured
-`days_off_keywords`. Recurring events (e.g. a weekly "CEO Day") are expanded
-via RRULE, so they count once per occurrence.
+`days_off_keywords`. Only all-day events and timed events of at least
+MIN_TIMED_EVENT_HOURS count, so a short reminder that mentions "OOO" in its
+title doesn't take a day off. Recurring events (e.g. a weekly "CEO Day") are
+expanded via RRULE, so they count once per occurrence.
 
 The month projection uses this actual per-month count instead of the flat
 `vacation_days_per_month` estimate; the static value remains the fallback
 when no calendar URL is configured or the feed can't be read at all.
 
 API notes: the ICS feed is fetched at most once per CALENDAR_TTL_SECONDS
-(6h) and cached under ~/Library/Caches/TogglMenuBar/. When a fetch fails,
-the stale cached copy is reused indefinitely. 0 Toggl API calls.
+(30 min) and cached under ~/Library/Caches/TogglMenuBar/; "Refresh Now"
+marks it stale so the next read fetches it again. When a fetch fails, the
+stale cached copy is reused indefinitely. 0 Toggl API calls.
 """
 
 import calendar as _calendar
@@ -27,7 +30,10 @@ import requests
 from integrations import load_integration_settings
 from preferences import CACHE_DIR, DEFAULT_PREFERENCES, load_preferences
 
-CALENDAR_TTL_SECONDS = 6 * 3600
+CALENDAR_TTL_SECONDS = 30 * 60
+
+# Timed events shorter than this never mark a day off (all-day events always can).
+MIN_TIMED_EVENT_HOURS = 4
 
 ICS_CACHE_FILE = CACHE_DIR / "days_off_calendar.ics"
 ICS_META_FILE = CACHE_DIR / "days_off_calendar_meta.json"
@@ -73,6 +79,28 @@ def _load_ics_text(url, force=False):
             except OSError:
                 return None
         return None
+
+
+def mark_calendar_stale():
+    """Make the next read fetch the feed again (the cached copy stays as the
+    fallback if that fetch fails). Used by the manual "Refresh Now"."""
+    if not ICS_META_FILE.exists():
+        return
+    try:
+        meta = json.loads(ICS_META_FILE.read_text())
+        meta["fetched_at"] = 0
+        ICS_META_FILE.write_text(json.dumps(meta))
+    except (ValueError, OSError):
+        pass
+
+
+def _is_long_enough(start, end):
+    """All-day events always count; timed events need MIN_TIMED_EVENT_HOURS."""
+    if not isinstance(start, datetime):
+        return True
+    if not isinstance(end, datetime):
+        return False
+    return (end - start) >= timedelta(hours=MIN_TIMED_EVENT_HOURS)
 
 
 def _covered_dates(start, end):
@@ -133,7 +161,7 @@ def get_days_off_dates(range_start, range_end, keywords, ics_text):
         end = event.get("DTEND", start)
         start = start.dt if start is not None else None
         end = end.dt if end is not None else start
-        if start is None:
+        if start is None or not _is_long_enough(start, end):
             continue
         for d in _covered_dates(start, end):
             if range_start <= d <= range_end:

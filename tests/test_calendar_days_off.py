@@ -35,6 +35,18 @@ DTSTART;TZID=America/New_York:20260710T150000
 DTEND;TZID=America/New_York:20260710T160000
 SUMMARY:Client sync
 END:VEVENT
+BEGIN:VEVENT
+UID:reminder@test
+DTSTART;TZID=America/New_York:20260713T113000
+DTEND;TZID=America/New_York:20260713T114500
+SUMMARY:Tell the client: OOO next Friday
+END:VEVENT
+BEGIN:VEVENT
+UID:half-day@test
+DTSTART;TZID=America/New_York:20260714T130000
+DTEND;TZID=America/New_York:20260714T170000
+SUMMARY:OOO afternoon
+END:VEVENT
 END:VCALENDAR
 """
 
@@ -68,6 +80,14 @@ class TestGetDaysOffDates:
     def test_range_bounds_respected(self):
         days = get_days_off_dates(date(2026, 7, 6), date(2026, 7, 12), KEYWORDS, FIXTURE_ICS)
         assert days == {date(2026, 7, 8)}
+
+    def test_short_timed_event_with_keyword_ignored(self):
+        days = get_days_off_dates(*JULY_RANGE, KEYWORDS, FIXTURE_ICS)
+        assert date(2026, 7, 13) not in days  # 15-minute reminder mentioning OOO
+
+    def test_timed_event_of_four_hours_counts(self):
+        days = get_days_off_dates(*JULY_RANGE, KEYWORDS, FIXTURE_ICS)
+        assert date(2026, 7, 14) in days
 
     def test_unparseable_ics_returns_none(self):
         assert get_days_off_dates(*JULY_RANGE, KEYWORDS, "not an ics feed") is None
@@ -107,9 +127,11 @@ class TestGetMonthDaysOff:
         )
         result = get_month_days_off(2026, 7)
         assert result["source"] == "calendar"
-        # 5 recurring CEO-day Wednesdays + Jul 27/28 vacation (Mon/Tue).
-        # The Jul 25 "Day off" is a Saturday and must not reduce workable days.
-        assert result["vacation_days"] == 7
+        # 5 recurring CEO-day Wednesdays + Jul 14 OOO afternoon (4h) +
+        # Jul 27/28 vacation (Mon/Tue). The Jul 13 reminder is too short, and
+        # the Jul 25 "Day off" is a Saturday: neither reduces workable days.
+        assert result["vacation_days"] == 8
+        assert "2026-07-13" not in result["dates"]
         assert "2026-07-25" not in result["dates"]
         assert "2026-07-27" in result["dates"]
 
@@ -129,3 +151,38 @@ class TestPreferencesValidation:
         prefs["days_off_keywords"] = ["vacation", ""]
         errors = validate_preferences(prefs)
         assert any("days_off_keywords" in e for e in errors)
+
+
+class TestMarkCalendarStale:
+    def test_next_read_fetches_again(self, monkeypatch, tmp_path):
+        import json
+
+        cache = tmp_path / "cal.ics"
+        meta = tmp_path / "meta.json"
+        monkeypatch.setattr(calendar_days_off, "ICS_CACHE_FILE", cache)
+        monkeypatch.setattr(calendar_days_off, "ICS_META_FILE", meta)
+        cache.write_text("old")
+        import time
+        meta.write_text(json.dumps({"url": "u", "fetched_at": time.time()}))
+
+        fetched = []
+
+        class Resp:
+            text = "new"
+
+            def raise_for_status(self):
+                pass
+
+        def fake_get(url, timeout):
+            fetched.append(url)
+            return Resp()
+
+        monkeypatch.setattr(calendar_days_off.requests, "get", fake_get)
+        assert calendar_days_off._load_ics_text("u") == "old"  # still fresh
+        calendar_days_off.mark_calendar_stale()
+        assert calendar_days_off._load_ics_text("u") == "new"
+        assert fetched == ["u"]
+
+    def test_no_cache_is_a_no_op(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(calendar_days_off, "ICS_META_FILE", tmp_path / "missing.json")
+        calendar_days_off.mark_calendar_stale()

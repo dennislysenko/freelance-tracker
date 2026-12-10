@@ -262,6 +262,8 @@ class FreelanceTrackerApp(rumps.App):
     def _dashboard_refresh(self):
         """Called from dashboard Refresh button — update in-place, don't dismiss."""
         force_refresh_entries()
+        from calendar_days_off import mark_calendar_stale
+        mark_calendar_stale()
         self.update_display()
 
     def _dashboard_refresh_projects(self):

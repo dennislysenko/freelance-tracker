@@ -179,7 +179,7 @@ Example: If you earned $1,000 hourly in 4 worked days and have 12 workable days 
 2. Paste it into **Settings → Integrations → Google Calendar ICS URL** (stored in the local `.env`, never in `preferences.json`).
 3. Optionally tune **Settings → Work Planning → Days Off Keywords** (comma-separated; defaults include `vacation`, `day off`, `ooo`, `out of office`, `ceo day`, `holiday`, `pto`).
 
-Any business day with an event whose title contains one of the keywords counts as a day off — recurring events (like a weekly "CEO Day") count once per occurrence, and multi-day vacations count each covered weekday. The projection line shows "N days off excluded (from calendar)" when the calendar is driving the count. The feed is fetched at most every 6 hours and cached; if it can't be fetched and no cache exists, the app falls back to `vacation_days_per_month`.
+Any business day with an all-day event, or a timed event of 4 hours or more, whose title contains one of the keywords counts as a day off (short reminders that just mention "OOO" don't) — recurring events (like a weekly "CEO Day") count once per occurrence, and multi-day vacations count each covered weekday. The projection line shows "N days off excluded (from calendar)" when the calendar is driving the count. The feed is fetched at most every 30 minutes and cached (Refresh fetches it again); if it can't be fetched and no cache exists, the app falls back to `vacation_days_per_month`.
 
 To adjust the fallback vacation days, use **Settings → Work Planning → Vacation Days/Month** or edit preferences:
 ```json
