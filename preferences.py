@@ -47,6 +47,8 @@ DEFAULT_PREFERENCES = {
     "gusto_sync_start_date": "",  # Optional YYYY-MM-DD: earliest day ever pushed (backfill floor)
     "gusto_backfill_unworked_days": False,  # Put closed-month work (after the last bill) on the open month's unworked days, earliest first
     "gusto_keep_entries_whole": False,  # Never cut an entry at the cap or across backfill days; hold it whole instead
+    "pace_by_workdays": True,
+    "show_workday_segments": True,  # Hovering a work-day-paced bar shows one segment per counted work day  # Pace retainer bars by work days (weekdays minus calendar days off) instead of calendar days
     "assume_all_billable": False,  # Count every Toggl entry as billable, ignoring its billable flag (auto-on for plans without billable rates)
     "upwork_reminders_enabled": True,  # Notify Fri 4 PM / Sun 6 PM while Upwork time is waiting
     "upwork_browser": "Google Chrome",  # Browser with the Upwork fill extension; Push to Upwork opens it
@@ -199,6 +201,12 @@ def validate_preferences(prefs):
     # Optional fields: Upwork push
     if 'assume_all_billable' in prefs and not isinstance(prefs['assume_all_billable'], bool):
         errors.append("'assume_all_billable': must be true or false")
+
+    if 'pace_by_workdays' in prefs and not isinstance(prefs['pace_by_workdays'], bool):
+        errors.append("'pace_by_workdays': must be true or false")
+
+    if 'show_workday_segments' in prefs and not isinstance(prefs['show_workday_segments'], bool):
+        errors.append("'show_workday_segments': must be true or false")
     if 'gusto_keep_entries_whole' in prefs and not isinstance(prefs['gusto_keep_entries_whole'], bool):
         errors.append("'gusto_keep_entries_whole': must be true or false")
     if 'gusto_backfill_unworked_days' in prefs and not isinstance(prefs['gusto_backfill_unworked_days'], bool):

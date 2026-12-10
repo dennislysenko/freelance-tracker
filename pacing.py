@@ -12,7 +12,7 @@ math.
 from __future__ import annotations
 
 import calendar as _calendar
-from datetime import date
+from datetime import date, timedelta
 
 from toggl_data import (
     get_lbd_billing_cycle_bounds,
@@ -53,6 +53,73 @@ BAND_COLORS = {
 NEEDS_ATTENTION = ("cap_out_of_reach", "way_behind", "behind")
 
 
+def _is_workday(d, is_day_off):
+    return d.weekday() < 5 and not (is_day_off and is_day_off(d))
+
+
+def _workday_progress(cycle_start, cycle_end, today, is_day_off, today_logged):
+    """(elapsed workdays, work days) in [cycle_start, cycle_end].
+
+    Today counts half until any time is logged on it, so the bar doesn't open
+    each morning a full day behind.
+    """
+    days = []
+    elapsed = 0.0
+    d = cycle_start
+    while d <= cycle_end:
+        if _is_workday(d, is_day_off):
+            days.append(d)
+            if d < today:
+                elapsed += 1
+            elif d == today:
+                elapsed += 1.0 if today_logged else 0.5
+        d += timedelta(days=1)
+    return elapsed, days
+
+
+def _remaining_workdays(today, cycle_end, is_day_off):
+    count = 0
+    d = today + timedelta(days=1)
+    while d <= cycle_end:
+        if _is_workday(d, is_day_off):
+            count += 1
+        d += timedelta(days=1)
+    return count
+
+
+def workday_options(prefs, projection=None, today=None):
+    """compute_pacing keyword arguments for the user's pacing preference.
+
+    Reads `pace_by_workdays` (default on) and the days-off calendar (Google
+    Calendar dates when connected; weekdays only otherwise). `projection` is
+    the month projection, used to tell whether anything is logged today.
+    0 Toggl calls.
+    """
+    if not prefs.get("pace_by_workdays", True):
+        return {"by_workdays": False}
+    today = today or date.today()
+    from calendar_days_off import get_month_days_off
+
+    months = {}
+
+    def is_day_off(d):
+        key = (d.year, d.month)
+        if key not in months:
+            try:
+                info = get_month_days_off(d.year, d.month, prefs=prefs)
+                months[key] = set(info.get("dates") or [])
+            except Exception:
+                months[key] = set()
+        return d.isoformat() in months[key]
+
+    worked = ((projection or {}).get("trace") or {}).get("worked_day_dates") or []
+    return {
+        "by_workdays": True,
+        "is_day_off": is_day_off,
+        "today_logged": today.isoformat() in worked,
+    }
+
+
 def _remaining_month_biz_days(today):
     days_in_month = _calendar.monthrange(today.year, today.month)[1]
     return sum(
@@ -62,7 +129,8 @@ def _remaining_month_biz_days(today):
 
 
 def compute_pacing(hours, target, carryover_balance=0.0, billing_type=None,
-                   proj_def=None, today=None):
+                   proj_def=None, today=None, by_workdays=False, is_day_off=None,
+                   today_logged=False):
     """Return the pacing state for one tracked project.
 
     Args:
@@ -73,6 +141,11 @@ def compute_pacing(hours, target, carryover_balance=0.0, billing_type=None,
         billing_type: the project's billing type, or None.
         proj_def: the project definition dict (used for `last_billed_date`).
         today: override for tests.
+        by_workdays: measure elapsed time in work days (weekdays minus
+            `is_day_off` dates) instead of calendar days; see workday_options.
+        is_day_off: callable date -> bool for calendar days off.
+        today_logged: whether anything is logged today; until then today
+            counts as half a work day elapsed.
 
     Returns a dict with the numbers behind the label so callers can be as
     blunt as they like: `pace_ratio` (post-shrinkage), `raw_ratio`,
@@ -99,6 +172,22 @@ def compute_pacing(hours, target, carryover_balance=0.0, billing_type=None,
             elapsed_days = (today - cycle_start).days + 1 if today >= cycle_start else 0
         except ValueError:
             is_lbd = False
+
+    if by_workdays:
+        if not is_lbd:
+            cycle_bounds = (date(today.year, today.month, 1),
+                            date(today.year, today.month, days_in_month))
+        else:
+            cycle_bounds = (cycle_start, cycle_end)
+        elapsed_work, workdays = _workday_progress(
+            *cycle_bounds, today, is_day_off, today_logged)
+        total_work = len(workdays)
+        if today > cycle_bounds[1]:
+            calendar_pct = 100.0
+        elif total_work:
+            calendar_pct = elapsed_work / total_work * 100
+        # else: a cycle with no work days keeps the calendar-day share
+        elapsed_days = elapsed_work
 
     raw_ratio = percentage / max(calendar_pct, 0.1)
     # Bayesian shrinkage toward neutral (1.0) early in the cycle: the ratio is
@@ -127,7 +216,9 @@ def compute_pacing(hours, target, carryover_balance=0.0, billing_type=None,
     # Remaining business days in the cycle. Computed for every project so the
     # MCP side can report hours/day; only capped projects use it for banding.
     remaining_biz_days = None
-    if is_lbd:
+    if by_workdays:
+        remaining_biz_days = _remaining_workdays(today, cycle_bounds[1], is_day_off)
+    elif is_lbd:
         try:
             remaining_biz_days = get_lbd_remaining_business_days(
                 proj_def['last_billed_date'], today=today)
@@ -161,6 +252,9 @@ def compute_pacing(hours, target, carryover_balance=0.0, billing_type=None,
         "clamped_pct": clamped_pct,
         "calendar_pct": calendar_pct,
         "elapsed_days": elapsed_days,
+        "by_workdays": bool(by_workdays),
+        # The work days the elapsed share counts, in order (work-day pacing only).
+        "workdays": [d.isoformat() for d in workdays] if by_workdays else None,
         "raw_ratio": raw_ratio,
         "pace_ratio": pace_ratio,
         "band": band,

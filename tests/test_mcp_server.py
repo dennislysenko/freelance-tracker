@@ -31,6 +31,7 @@ def stubbed(monkeypatch, tmp_path):
         "cache_ttl_today": 1800,
         "vacation_days_per_month": 4,
         "days_off_keywords": ["pto"],
+        "pace_by_workdays": False,  # pacing cases below pin calendar-day pacing
         "project_targets": {"Side Gig": 10},
         "retainer_hourly_rates": {},
         "monthly_rev_share": {"2026-04": 500},

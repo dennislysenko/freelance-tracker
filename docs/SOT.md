@@ -130,10 +130,12 @@ Inputs:
 - `calendar_pct` = elapsed time in cycle (calendar month, or LBD billing cycle if `last_billed_date` is set)
 - `elapsed_days` = days into the cycle (1 on the first day)
 
+**Work-day pacing** (`pace_by_workdays`, default on; Settings → Work Planning → "Pace retainers by work days", also in the native window's Work Planning tab): `calendar_pct` and `elapsed_days` count **work days** instead of calendar days. Work days are weekdays minus calendar days off (Google Calendar dates when connected, see Projection; weekdays only otherwise), across every month an LBD cycle spans. Today counts as **half** a work day until any time is logged today (from the projection's `worked_day_dates`), then a full one, so the bar does not open each morning a day behind. The marker holds still over weekends and days off. Remaining business days (hours per remaining day, the late-cycle guard) also skip days off. Shrinkage reaches full strength after 5 work days. Off → the calendar-day behaviour below, unchanged. **Hover segments** (`show_workday_segments`, default on; "Show work days on hover" next to it): hovering a work-day-paced retainer splits its bar into one segment per counted work day (`compute_pacing` returns them as `workdays`), with today's segment shaded; hovering a segment shows its date ("Wed Dec 16"). Implemented in `pacing.workday_options` (reads the preference and days off) and `compute_pacing(by_workdays=…)`; both the dashboard bars and the MCP `get_month_status` use it. API cost: 0 Toggl calls (days off come from the cached calendar feed).
+
 Ratio with early-cycle Bayesian shrinkage:
 ```
 raw_ratio       = percentage / max(calendar_pct, 0.1)
-shrink_weight   = min(elapsed_days / 5, 1.0)        # 0.2 on day 1, 1.0 by day 5
+shrink_weight   = min(elapsed_days / 5, 1.0)        # 0.2 on day 1, 1.0 by day 5 (work days when work-day pacing is on)
 effective_ratio = raw_ratio · shrink_weight + 1.0 · (1 − shrink_weight)
 ```
 The shrinkage damps noisy ratios when the denominator is tiny at the start of a cycle. By day 5 it has no effect.

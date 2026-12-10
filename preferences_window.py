@@ -225,6 +225,20 @@ class PreferencesWindowController:
             view, "Assume all hours are billable", 20, y,
             bool(self.current_prefs.get('assume_all_billable', False)),
         )
+        y -= 30
+
+        # Retainer pacing: work days (weekdays minus calendar days off) vs
+        # calendar days
+        self.widgets['pace_by_workdays'] = self._create_checkbox(
+            view, "Pace retainers by work days", 20, y,
+            bool(self.current_prefs.get('pace_by_workdays', True)),
+        )
+        self.widgets['pace_by_workdays'].setFrame_(NSMakeRect(20, y, 250, 25))
+        self.widgets['show_workday_segments'] = self._create_checkbox(
+            view, "Show work days on hover", 280, y,
+            bool(self.current_prefs.get('show_workday_segments', True)),
+        )
+        self.widgets['show_workday_segments'].setFrame_(NSMakeRect(280, y, 260, 25))
         y -= 40
 
         # Project targets header
@@ -1010,6 +1024,12 @@ class PreferencesWindowController:
         self.widgets['assume_all_billable'].setState_(
             NSOnState if self.current_prefs.get('assume_all_billable', False) else NSOffState
         )
+        self.widgets['pace_by_workdays'].setState_(
+            NSOnState if self.current_prefs.get('pace_by_workdays', True) else NSOffState
+        )
+        self.widgets['show_workday_segments'].setState_(
+            NSOnState if self.current_prefs.get('show_workday_segments', True) else NSOffState
+        )
 
         self.widgets['toggl_api_token'].setStringValue_(self.current_integrations.get('TOGGL_API_TOKEN', ''))
         self.widgets['toggl_workspace_id'].setStringValue_(self.current_integrations.get('TOGGL_WORKSPACE_ID', ''))
@@ -1245,6 +1265,8 @@ class PreferencesWindowController:
             'upwork_reminders_enabled': self.widgets['upwork_reminders_enabled'].state() == NSOnState,
             'upwork_browser': str(self.widgets['upwork_browser'].stringValue() or '').strip() or 'Google Chrome',
             'assume_all_billable': self.widgets['assume_all_billable'].state() == NSOnState,
+            'pace_by_workdays': self.widgets['pace_by_workdays'].state() == NSOnState,
+            'show_workday_segments': self.widgets['show_workday_segments'].state() == NSOnState,
         })
 
         integration_settings = {
@@ -1382,6 +1404,8 @@ class PreferencesWindowController:
             self.widgets['upwork_reminders_enabled'].setState_(NSOnState)
             self.widgets['upwork_browser'].setStringValue_("Google Chrome")
             self.widgets['assume_all_billable'].setState_(NSOffState)
+            self.widgets['pace_by_workdays'].setState_(NSOnState)
+            self.widgets['show_workday_segments'].setState_(NSOnState)
 
             # Clear all project target fields
             for i in range(self.PROJECT_TARGET_ROWS):

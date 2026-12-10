@@ -25,3 +25,15 @@ def _hermetic_billable_policy(monkeypatch):
 def _hermetic_billing_log(monkeypatch, tmp_path):
     """Keep the billing log off the real Application Support folder."""
     monkeypatch.setattr(billing_log, "LOG_FILE", tmp_path / "billing_periods.json")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_days_off_calendar(monkeypatch):
+    """Keep the days-off calendar off the network and the real .env.
+
+    With no ICS URL the projection and work-day pacing use weekdays only.
+    Calendar tests patch `load_integration_settings` back themselves.
+    """
+    import calendar_days_off
+
+    monkeypatch.setattr(calendar_days_off, "load_integration_settings", lambda: {})

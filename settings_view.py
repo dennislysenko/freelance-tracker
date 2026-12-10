@@ -634,6 +634,8 @@ def _render_panel_work(prefs):
     from datetime import datetime
     vac = int(prefs.get("vacation_days_per_month", 4) or 0)
     keywords_str = ", ".join(prefs.get("days_off_keywords") or [])
+    pace_by_workdays = bool(prefs.get("pace_by_workdays", True))
+    show_workday_segments = bool(prefs.get("show_workday_segments", True))
     _this_month = datetime.now().strftime("%Y-%m")
     rev_share = prefs.get("monthly_rev_share", {}).get(_this_month, 0) or 0
     rev_share_val = int(rev_share) if rev_share == int(rev_share) else rev_share
@@ -670,6 +672,24 @@ def _render_panel_work(prefs):
         (case-insensitive, recurring events included) are excluded from the month
         projection. Vacation Days/Month is only the fallback when no calendar is
         configured or it can’t be fetched.
+    </div>
+    <label class="br-toggle mcp-toggle">
+        <input type="checkbox" id="set_pace_by_workdays"{' checked' if pace_by_workdays else ''}>
+        <span>Pace retainers by work days</span>
+    </label>
+    <div class="settings-help">
+        Retainer bars measure how much of the month (or billing cycle) has gone by in
+        work days: weekdays minus your calendar days off, with today counting half
+        until you log time on it. The marker holds still over weekends and days off.
+        Turn it off to pace by calendar days.
+    </div>
+    <label class="br-toggle mcp-toggle">
+        <input type="checkbox" id="set_show_workday_segments"{' checked' if show_workday_segments else ''}>
+        <span>Show work days on hover</span>
+    </label>
+    <div class="settings-help">
+        Hovering a retainer splits its bar into one segment per work day it counts;
+        hover a segment to see its date.
     </div>
     <div class="settings-field">
         <label for="set_rev_share">This Month's Rev Share</label>
@@ -1735,6 +1755,8 @@ def generate_settings_js():
             gusto_keep_entries_whole: settingsReadBool('set_gusto_keep_entries_whole'),
             upwork_reminders_enabled: settingsReadBool('set_upwork_reminders_enabled'),
             assume_all_billable: settingsReadBool('set_assume_all_billable'),
+            pace_by_workdays: settingsReadBool('set_pace_by_workdays'),
+            show_workday_segments: settingsReadBool('set_show_workday_segments'),
             upwork_browser: (document.getElementById('set_upwork_browser') || {}).value || '',
             mcp_enabled: settingsReadBool('set_mcp_enabled'),
             mcp_anonymize: settingsReadBool('set_mcp_anonymize'),

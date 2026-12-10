@@ -41,6 +41,8 @@ _SETTINGS_KEYS = (
     "upwork_reminders_enabled",
     "upwork_browser",
     "assume_all_billable",
+    "pace_by_workdays",
+    "show_workday_segments",
     "gusto_backfill_unworked_days",
     "gusto_keep_entries_whole",
 )
@@ -246,8 +248,8 @@ def apply_settings_save(payload: Dict[str, Any]) -> Dict[str, Any]:
             value = payload[key]
             if key in ("mcp_enabled", "mcp_anonymize", "mcp_write_enabled",
                        "gusto_sync_enabled", "upwork_reminders_enabled",
-                       "assume_all_billable", "gusto_backfill_unworked_days",
-                       "gusto_keep_entries_whole"):
+                       "assume_all_billable", "pace_by_workdays", "show_workday_segments",
+                       "gusto_backfill_unworked_days", "gusto_keep_entries_whole"):
                 value = bool(value)
             elif key in ("gusto_project", "gusto_sync_start_date"):
                 value = str(value or "").strip()

@@ -141,3 +141,162 @@ def test_label_and_color_follow_band():
     r = compute_pacing(20, 100, today=MID)
     assert r["label"] == pacing.BAND_LABELS["way_behind"]
     assert r["color"] == pacing.BLUE
+
+
+# --- Work-day pacing -------------------------------------------------------
+# December 2026: 23 weekdays; these 6 are calendar days off, leaving 17.
+DEC_OFF = {date(2026, 12, d) for d in (11, 14, 15, 24, 25, 28)}
+
+
+def _dec(hours=40, target=100, today=date(2026, 12, 10), **kw):
+    kw.setdefault("is_day_off", lambda d: d in DEC_OFF)
+    return compute_pacing(hours, target, today=today, by_workdays=True, **kw)
+
+
+def test_workdays_today_counts_half_until_logged():
+    # Dec 1-4 and 7-9 are 7 full work days; Thu 12-10 is today.
+    assert _dec(today_logged=False)["calendar_pct"] == pytest.approx(7.5 / 17 * 100)
+    assert _dec(today_logged=True)["calendar_pct"] == pytest.approx(8 / 17 * 100)
+
+
+def test_workdays_marker_holds_still_over_days_off_and_weekends():
+    friday_off = _dec(today=date(2026, 12, 11))["calendar_pct"]
+    saturday = _dec(today=date(2026, 12, 12))["calendar_pct"]
+    tuesday_off = _dec(today=date(2026, 12, 15))["calendar_pct"]
+    assert friday_off == saturday == tuesday_off == pytest.approx(8 / 17 * 100)
+
+
+def test_workdays_remaining_skips_days_off():
+    # After 12-10: 16-18, 21-23, 29-31.
+    assert _dec()["remaining_biz_days"] == 9
+
+
+def test_workdays_without_calendar_count_weekdays():
+    r = compute_pacing(40, 100, today=date(2026, 12, 10), by_workdays=True, today_logged=True)
+    assert r["calendar_pct"] == pytest.approx(8 / 23 * 100)
+    assert r["by_workdays"] is True
+
+
+def test_workdays_read_more_behind_than_calendar_days_with_days_off_ahead():
+    calendar_days = compute_pacing(35, 100, today=date(2026, 12, 10))
+    work_days = _dec(35, today_logged=True)
+    assert calendar_days["band"] == "on_pace"    # 35% vs 32% of the month
+    assert work_days["band"] == "behind"         # 35% vs 47% of the work days
+
+
+def test_workdays_shrinkage_counts_work_days():
+    # Thu 12-3 before logging: 2.5 work days elapsed -> half-strength signal.
+    r = _dec(0, today=date(2026, 12, 3))
+    assert r["elapsed_days"] == 2.5
+    assert r["pace_ratio"] == pytest.approx(0.5)
+
+
+def test_workdays_lbd_cycle_spans_two_months():
+    # Billed through 11-25: cycle 11-26..12-31. Nov 26 is a day off.
+    off = DEC_OFF | {date(2026, 11, 26)}
+    r = _dec(today=date(2026, 12, 10), billing_type="hourly_with_cap",
+             proj_def={"last_billed_date": "2026-11-25"},
+             is_day_off=lambda d: d in off, today_logged=True)
+    # Nov: 27 (Fri), 30 (Mon) = 2 work days; Dec: 17 -> 19 total; 2 + 8 elapsed.
+    assert r["calendar_pct"] == pytest.approx(10 / 19 * 100)
+    assert r["remaining_biz_days"] == 9
+
+
+def test_workday_options_follow_the_preference(monkeypatch):
+    import calendar_days_off
+
+    assert pacing.workday_options({"pace_by_workdays": False}) == {"by_workdays": False}
+
+    monkeypatch.setattr(
+        calendar_days_off, "get_month_days_off",
+        lambda y, m, prefs=None: {"source": "calendar", "vacation_days": 1,
+                                  "dates": ["2026-12-11"] if m == 12 else []},
+    )
+    projection = {"trace": {"worked_day_dates": ["2026-12-09", "2026-12-10"]}}
+    opts = pacing.workday_options({}, projection, today=date(2026, 12, 10))
+    assert opts["by_workdays"] is True  # on by default
+    assert opts["today_logged"] is True
+    assert opts["is_day_off"](date(2026, 12, 11))
+    assert not opts["is_day_off"](date(2026, 12, 10))
+    assert not opts["is_day_off"](date(2026, 11, 11))
+
+    opts = pacing.workday_options({}, {"trace": {"worked_day_dates": ["2026-12-09"]}},
+                                  today=date(2026, 12, 10))
+    assert opts["today_logged"] is False
+
+
+def test_pace_by_workdays_preference_validates():
+    from preferences import DEFAULT_PREFERENCES, validate_preferences
+
+    assert DEFAULT_PREFERENCES["pace_by_workdays"] is True
+    prefs = dict(DEFAULT_PREFERENCES, pace_by_workdays="yes")
+    errors = validate_preferences(prefs)
+    errors = errors[1] if isinstance(errors, tuple) else errors
+    assert any("pace_by_workdays" in e for e in errors)
+
+
+def test_pace_by_workdays_saves_from_dashboard_settings(monkeypatch):
+    import settings_handler
+    import settings_view
+
+    saved = {}
+    monkeypatch.setattr(settings_handler, "load_preferences", lambda: {})
+    monkeypatch.setattr(settings_handler, "validate_preferences", lambda prefs: [])
+    monkeypatch.setattr(settings_handler, "save_preferences", lambda prefs: saved.update(prefs))
+    assert settings_handler.apply_settings_save({"pace_by_workdays": 0})["ok"]
+    assert saved["pace_by_workdays"] is False
+
+    on = settings_view._render_panel_work({})
+    off = settings_view._render_panel_work({"pace_by_workdays": False})
+    assert 'id="set_pace_by_workdays" checked' in on
+    assert 'id="set_pace_by_workdays">' in off
+
+
+def test_workdays_lists_the_counted_days():
+    days = _dec()["workdays"]
+    assert len(days) == 17
+    assert days[:5] == ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"]
+    assert "2026-12-11" not in days and "2026-12-12" not in days
+    assert compute_pacing(40, 100, today=date(2026, 12, 10))["workdays"] is None
+
+
+def test_workday_segments_render_on_hover_and_can_be_hidden(monkeypatch):
+    import dashboard_panel
+    from dashboard_panel import DashboardPanelController
+
+    prefs = {
+        "project_targets": {},
+        "projects": {"Retainer": {"billing_type": "fixed_monthly", "monthly_amount": 1000,
+                                  "hour_tracking": "soft", "target_hours": 20}},
+    }
+    monkeypatch.setattr(dashboard_panel, "load_preferences", lambda: prefs)
+    monkeypatch.setattr(dashboard_panel, "get_previous_month_balance", lambda name: (0.0, ""))
+    monthly = {"total": 500, "projection": {},
+               "all_projects": [{"name": "Retainer", "earnings": 500, "hours": 8, "billable": True}]}
+
+    def render():
+        DashboardPanelController._instance = None
+        c = DashboardPanelController()
+        return c._generate_html({"total": 0, "all_projects": []}, {"total": 0, "all_projects": []}, monthly)
+
+    html = render()
+    weekdays_this_month = sum(1 for d in range(1, 32)
+                              if _safe_date(d) and _safe_date(d).weekday() < 5)
+    assert '<div class="workday-segments">' in html
+    assert html.count('class="wd-seg') == weekdays_this_month
+    assert 'data-label="' in html
+
+    prefs["show_workday_segments"] = False
+    assert '<div class="workday-segments">' not in render()
+
+    prefs["show_workday_segments"] = True
+    prefs["pace_by_workdays"] = False
+    assert '<div class="workday-segments">' not in render()
+
+
+def _safe_date(day):
+    today = date.today()
+    try:
+        return date(today.year, today.month, day)
+    except ValueError:
+        return None

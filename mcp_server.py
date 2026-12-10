@@ -34,7 +34,7 @@ import toggl_data  # noqa: E402
 import upwork_push  # noqa: E402
 from carryover import get_previous_month_balance  # noqa: E402
 from diagnostics import _excel_label  # noqa: E402
-from pacing import compute_pacing  # noqa: E402
+from pacing import compute_pacing, workday_options  # noqa: E402
 from preferences import CACHE_DIR, load_preferences  # noqa: E402
 from toggl_data import (  # noqa: E402
     CacheMissError,
@@ -320,6 +320,7 @@ def build_month_status() -> Dict[str, Any]:
 
     monthly = calculate_period_earnings("monthly")
     projection = calculate_monthly_projection()
+    pace_options = workday_options(prefs, projection, today)
     by_name = {p.get("name"): p for p in monthly.get("all_projects", [])}
 
     names = list(by_name.keys())
@@ -353,7 +354,8 @@ def build_month_status() -> Dict[str, Any]:
                     or billing_type == "hourly_with_cap":
                 carryover_balance, prev_label = get_previous_month_balance(name)
             pacing = compute_pacing(
-                p.get("hours", 0.0), target, carryover_balance, billing_type, proj_def, today=today
+                p.get("hours", 0.0), target, carryover_balance, billing_type, proj_def, today=today,
+                **pace_options,
             )
             row["carryover_hours"] = carryover_balance
             row["carryover_from"] = prev_label or None

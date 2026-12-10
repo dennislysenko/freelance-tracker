@@ -42,7 +42,7 @@ class EditingWebView(WKWebView):
         return objc.super(EditingWebView, self).performKeyEquivalent_(event)
 from preferences import load_preferences, save_preferences, DEFAULT_PREFERENCES
 from carryover import get_previous_month_balance
-from pacing import compute_pacing
+from pacing import compute_pacing, workday_options
 from integrations import load_integration_settings
 from assistant import AssistantSession
 from assistant_view import (
@@ -304,6 +304,31 @@ class DashboardViewController(NSViewController):
         view.setBoundsSize_((w, h))
         view.layoutSubtreeIfNeeded()
 
+
+
+def _workday_segments_html(pacing):
+    """Hover overlay: one segment per work day the pace counts (work-day pacing only)."""
+    from datetime import date as _date
+
+    days = pacing.get('workdays') or []
+    if not pacing.get('by_workdays') or not days:
+        return ""
+    today = _date.today().isoformat()
+    n = len(days)
+    segs = []
+    for i, iso in enumerate(days):
+        d = _date.fromisoformat(iso)
+        label = f"{d.strftime('%a %b')} {d.day}"
+        classes = ["wd-seg"]
+        if iso == today:
+            classes.append("today")
+            label += " · today"
+        if i < n / 4:
+            classes.append("edge-start")
+        elif i >= n * 3 / 4:
+            classes.append("edge-end")
+        segs.append(f'<span class="{" ".join(classes)}" data-label="{_esc(label)}"></span>')
+    return f'<div class="workday-segments">{"".join(segs)}</div>'
 
 class DashboardPanelController:
     """
@@ -1014,6 +1039,11 @@ class DashboardPanelController:
             projects_config,
         )
 
+        # Work-day pacing (default) needs the calendar days off and whether
+        # anything is logged today; both come from caches already warm here.
+        pace_options = workday_options(prefs, monthly.get('projection'))
+        show_workday_segments = prefs.get('show_workday_segments', True)
+
         # Collect projects into two groups: tracked (with targets) and untracked
         tracked_projects = []   # (percentage, html)
         untracked_projects = [] # (html,)
@@ -1044,7 +1074,8 @@ class DashboardPanelController:
 
             if target:
                 pacing = compute_pacing(
-                    p['hours'], target, carryover_balance, billing_type, proj_def
+                    p['hours'], target, carryover_balance, billing_type, proj_def,
+                    **pace_options,
                 )
                 effective_target = pacing['effective_target']
                 percentage = pacing['percentage']
@@ -1082,6 +1113,7 @@ class DashboardPanelController:
                     <div class="progress-track">
                         <div class="progress-fill-clip"><div class="progress-fill" style="width: {clamped_pct}%; background: {bar_color};"></div></div>
                         <div class="calendar-marker" style="left: {calendar_pct:.1f}%;"></div>
+                        {_workday_segments_html(pacing) if show_workday_segments else ""}
                     </div>
                     <div class="status-text">{status_text}</div>
                     {non_billable_html}
@@ -1642,6 +1674,76 @@ html, body {{
     height: 100%;
     border-radius: 3px;
     transition: width 0.6s ease;
+}}
+
+/* Work days the pace counts, shown while hovering a retainer. One segment
+   per work day; the hit area is taller than the 6px bar so it's easy to hover. */
+.workday-segments {{
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -6px;
+    bottom: -6px;
+    display: flex;
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}}
+
+.monthly-project:hover .workday-segments {{
+    opacity: 1;
+}}
+
+.wd-seg {{
+    position: relative;
+    flex: 1 1 0;
+}}
+
+.wd-seg + .wd-seg::before {{
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 6px;
+    width: 1px;
+    height: 6px;
+    background: #1c1c1e;
+}}
+
+.wd-seg:hover {{
+    background: linear-gradient(transparent 6px, rgba(255,255,255,0.28) 6px,
+                                rgba(255,255,255,0.28) 12px, transparent 12px);
+}}
+
+.wd-seg.today {{
+    background: linear-gradient(transparent 6px, rgba(255,255,255,0.14) 6px,
+                                rgba(255,255,255,0.14) 12px, transparent 12px);
+}}
+
+.wd-seg:hover::after {{
+    content: attr(data-label);
+    position: absolute;
+    bottom: 15px;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #2d2d30;
+    border: 1px solid rgba(255,255,255,0.12);
+    color: #c9d1d9;
+    font-size: 10.5px;
+    pointer-events: none;
+}}
+
+.wd-seg.edge-start:hover::after {{
+    left: 0;
+    transform: none;
+}}
+
+.wd-seg.edge-end:hover::after {{
+    left: auto;
+    right: 0;
+    transform: none;
 }}
 
 .calendar-marker {{

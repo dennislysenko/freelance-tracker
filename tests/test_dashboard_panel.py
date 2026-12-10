@@ -206,6 +206,7 @@ def test_lbd_capped_projects_use_billing_cycle_pace(monkeypatch):
         dashboard_panel,
         "load_preferences",
         lambda: {
+            "pace_by_workdays": False,  # these cases pin calendar-day pacing
             "project_targets": {},
             "projects": {
                 "Retainer Client": {
@@ -264,6 +265,7 @@ def test_late_cycle_unreachable_cap_downgrades_to_behind(monkeypatch):
         dashboard_panel,
         "load_preferences",
         lambda: {
+            "pace_by_workdays": False,  # these cases pin calendar-day pacing
             "project_targets": {},
             "projects": {
                 "Retainer Client": {
@@ -305,6 +307,7 @@ def test_late_cycle_reachable_cap_stays_on_pace(monkeypatch):
         dashboard_panel,
         "load_preferences",
         lambda: {
+            "pace_by_workdays": False,  # these cases pin calendar-day pacing
             "project_targets": {},
             "projects": {
                 "Retainer Client": {
