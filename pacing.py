@@ -120,6 +120,31 @@ def workday_options(prefs, projection=None, today=None):
     }
 
 
+def warm_workday_calendar(prefs, today=None):
+    """Resolve the days off every work-day-paced bar needs, off the main thread.
+
+    Covers this month and each month of a capped project's billing cycle, so
+    drawing the bars only reads answers that are already worked out.
+    """
+    if not prefs.get("pace_by_workdays", True):
+        return
+    today = today or date.today()
+    months = {(today.year, today.month)}
+    for defn in (prefs.get("projects") or {}).values():
+        if defn.get("billing_type") != "hourly_with_cap" or not defn.get("last_billed_date"):
+            continue
+        try:
+            d, end = get_lbd_billing_cycle_bounds(defn["last_billed_date"])
+        except (TypeError, ValueError):
+            continue
+        while d <= end:
+            months.add((d.year, d.month))
+            d += timedelta(days=1)
+    from calendar_days_off import get_month_days_off
+    for year, month in sorted(months):
+        get_month_days_off(year, month, prefs=prefs)
+
+
 def _remaining_month_biz_days(today):
     days_in_month = _calendar.monthrange(today.year, today.month)[1]
     return sum(

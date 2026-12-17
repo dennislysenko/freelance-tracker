@@ -188,6 +188,34 @@ class TestMarkCalendarStale:
         calendar_days_off.mark_calendar_stale()
 
 
+class TestOnlyMatchingEvents:
+    def test_drops_unrelated_events_and_keeps_the_rest(self):
+        slim = calendar_days_off._only_matching_events(FIXTURE_ICS, KEYWORDS)
+        assert "Client sync" not in slim
+        assert "CEO Day" in slim and "Vacation - Beach" in slim
+        assert slim.startswith("BEGIN:VCALENDAR") and slim.rstrip().endswith("END:VCALENDAR")
+
+    def test_folded_and_escaped_titles_still_match(self):
+        ics = FIXTURE_ICS.replace("SUMMARY:Client sync", "SUMMARY;LANGUAGE=en:Trip\\, va\n cation")
+        slim = calendar_days_off._only_matching_events(ics, ["trip, vacation"])
+        assert "UID:meeting@test" in slim and "UID:ceo-day@test" not in slim
+
+    def test_renamed_occurrence_replaces_its_series_day(self):
+        # One CEO Day renamed to a working day: that Wednesday is not off.
+        ics = FIXTURE_ICS.replace("END:VCALENDAR\n", """BEGIN:VEVENT
+UID:ceo-day@test
+RECURRENCE-ID;TZID=America/New_York:20260708T090000
+DTSTART;TZID=America/New_York:20260708T090000
+DTEND;TZID=America/New_York:20260708T170000
+SUMMARY:Client workshop
+END:VEVENT
+END:VCALENDAR
+""")
+        days = get_days_off_dates(*JULY_RANGE, KEYWORDS, ics)
+        assert date(2026, 7, 8) not in days
+        assert date(2026, 7, 15) in days
+
+
 class TestParseMemo:
     def test_same_feed_is_parsed_once(self, monkeypatch):
         monkeypatch.setattr(calendar_days_off, "_PARSE_MEMO", {})

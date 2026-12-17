@@ -3803,6 +3803,15 @@ html, body {{
         detail = _esc(state.get('detail') or '')
         note = '<div class="stripe-state-note">This creates a draft only. Review it in Stripe before sending.</div>'
 
+        if status == 'working':
+            return f"""
+            <div class="stripe-state-overlay">
+                <div class="stripe-state-card">
+                    <div class="stripe-state-title">{title}</div>
+                    <div class="stripe-state-detail">{detail}</div>
+                </div>
+            </div>"""
+
         if status == 'choose_customer':
             options_html = []
             for customer in state.get('customers', []):

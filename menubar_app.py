@@ -28,6 +28,7 @@ from update_window import UpdateWindowController
 from carryover import get_previous_month_balance
 from upwork_work_diary import build_work_diary_url
 import gusto_sync
+import net_guard
 import upwork_bridge
 import upwork_push
 from background_work import on_main_thread, run_in_background
@@ -118,7 +119,19 @@ class StatusItemClickHandler(NSObject):
         self._app.toggle_dashboard()
 
 
+# A popover opened on data older than this reloads behind it. Normally the
+# 30-minute timer keeps it fresher; after sleep it may not have fired yet.
+STALE_ON_OPEN_SECONDS = 1800
+
+
 class FreelanceTrackerApp(rumps.App):
+    # One background job at a time reads and writes the shared cache files.
+    _data_lock = threading.Lock()
+    _queued_prepare = None
+    _upwork_check_running = False
+    _invoice_running = False
+    _billing_closing = False
+
     def __init__(self):
         super(FreelanceTrackerApp, self).__init__(
             "Freelance Tracker",
@@ -258,10 +271,28 @@ class FreelanceTrackerApp(rumps.App):
             button = self._nsapp.nsstatusitem.button()
             _debug(f"toggle_dashboard: button={button}")
             self.dashboard.toggle(status_item_button=button)
+            self._reload_if_stale()
         except Exception as e:
             _debug(f"toggle_dashboard error: {e}")
             import traceback
             _debug(traceback.format_exc())
+
+    def _reload_if_stale(self):
+        """Just opened on old numbers: they show at once, newer ones follow."""
+        popover = self.dashboard.popover
+        if popover is None or not popover.isShown() or self.last_update is None:
+            return
+        if (datetime.now() - self.last_update).total_seconds() > STALE_ON_OPEN_SECONDS:
+            self.update_display_async()
+
+    def _run_data_job(self, work, done, failed, name):
+        """Run `work` on a worker thread, one data job at a time (see net_guard:
+        nothing on the main thread may touch the network)."""
+        def locked():
+            with self._data_lock:
+                return work()
+
+        run_in_background(locked, done, failed, name=name)
 
     def _dashboard_refresh(self):
         """Called from dashboard Refresh button — update in-place, don't dismiss.
@@ -277,8 +308,7 @@ class FreelanceTrackerApp(rumps.App):
 
     def _dashboard_clear_all_caches(self):
         """Called from dashboard cache-clear action — wipe caches and repopulate current data."""
-        clear_all_caches()
-        self.update_display()
+        self.update_display_async(prepare=clear_all_caches)
 
     def _dashboard_open_cache_folder(self):
         """Called from dashboard cache action — reveal the cache folder in Finder."""
@@ -302,14 +332,23 @@ class FreelanceTrackerApp(rumps.App):
         `settings_handler.apply_settings_save` once fields are wired in
         Phase 2+.
         """
-        try:
-            from settings_handler import apply_settings_save
-            result = apply_settings_save(payload or {})
-        except Exception as exc:
-            _debug(f"settings_save failed: {exc}")
-            result = {"ok": False, "errors": [f"Save failed: {exc}"]}
-        if self.dashboard is not None:
+        from settings_handler import apply_settings_save
+
+        def done(result):
+            if self.dashboard is None:
+                return
             self.dashboard.settings_ack(result)
+            # Went back to the dashboard before the save landed (a new OpenAI
+            # key is checked online): show the new settings there too.
+            if self.dashboard._view == "dashboard":
+                self.update_display()
+
+        def failed(exc):
+            _debug(f"settings_save failed: {exc}")
+            done({"ok": False, "errors": [f"Save failed: {exc}"]})
+
+        run_in_background(lambda: apply_settings_save(payload or {}), done, failed,
+                          name="settings-save")
         # Do NOT call self.update_display() here: it reloads the popover HTML
         # and wipes the "Saved ✓" flash. The dashboard picks up the new
         # preferences on the next auto-refresh cycle, and also refreshes
@@ -365,23 +404,27 @@ class FreelanceTrackerApp(rumps.App):
 
     def _dashboard_settings_refresh_stripe(self, payload):
         """Refresh the Stripe customer list using the supplied API key."""
+        from stripe_invoice import list_customers
+
         api_key = (payload or {}).get("api_key") or ""
-        try:
-            from stripe_invoice import list_customers
-            customers = list_customers(api_key=api_key)
-        except Exception as exc:
+
+        def done(customers):
+            if self.dashboard is not None:
+                self.dashboard.settings_ack({
+                    "type": "stripe_customers",
+                    "ok": True,
+                    "customers": [
+                        {"id": c.get("id", ""), "display_name": c.get("display_name") or c.get("id", "")}
+                        for c in customers
+                    ],
+                })
+
+        def failed(exc):
             _debug(f"refresh_stripe failed: {exc}")
-            customers = []
-        reply = {
-            "type": "stripe_customers",
-            "ok": True,
-            "customers": [
-                {"id": c.get("id", ""), "display_name": c.get("display_name") or c.get("id", "")}
-                for c in customers
-            ],
-        }
-        if self.dashboard is not None:
-            self.dashboard.settings_ack(reply)
+            done([])
+
+        run_in_background(lambda: list_customers(api_key=api_key), done, failed,
+                          name="stripe-customers")
 
     def _dashboard_settings_test_mcp(self):
         """Spawn mcp_server.py and do an initialize + tools/list round trip.
@@ -586,50 +629,72 @@ class FreelanceTrackerApp(rumps.App):
         import billing_close
 
         project_name = str(payload.get("project") or "")
-        try:
-            card = self._billing_card(
+        self._billing_request = request = object()
+
+        def work():
+            return self._billing_card(
                 load_preferences(), project_name, cutoff=payload.get("cutoff"),
                 replace_last=bool(payload.get("replace_last")),
                 destination=payload.get("destination"), note=str(payload.get("note") or ""))
-        except Exception as exc:
+
+        def done(card):
+            # Dismissed, or edited again, while this one was being worked out.
+            if self._billing_request is not request:
+                return
+            self.dashboard.set_billing_card(card)
+            self.dashboard.refresh_contents()
+
+        def failed(exc):
             _debug(f"billing preview failed for {project_name}: {exc}")
             message = str(exc) if isinstance(exc, billing_close.CloseError) else f"Could not read the hours: {exc}"
-            card = {"project": project_name, "fatal": message}
-        self.dashboard.set_billing_card(card)
-        self.dashboard.refresh_contents()
+            done({"project": project_name, "fatal": message})
+
+        self._run_data_job(work, done, failed, name="billing-preview")
 
     def _dashboard_billing_confirm(self, payload):
         """Close the period: append it to the billing log and move the last billed date."""
-        if self.dashboard is None:
-            return
+        if self.dashboard is None or self._billing_closing:
+            return  # a second click must not close the period twice
         import billing_close
         import billing_log
 
         project_name = str(payload.get("project") or "")
-        prefs = load_preferences()
-        try:
+        self._billing_closing = True
+        self._billing_request = None
+
+        def work():
+            prefs = load_preferences()
             record = billing_close.close(
                 prefs, project_name, payload.get("cutoff") or None,
                 destination=payload.get("destination") or None,
                 note=str(payload.get("note") or ""),
                 replace_last=bool(payload.get("replace_last")))
             save_preferences(prefs)
-        except billing_close.CloseError as exc:
-            self._dashboard_billing_preview(payload)
-            _debug(f"billing close refused for {project_name}: {exc}")
-            return
-        except Exception as exc:
+            return record
+
+        def done(record):
+            self._billing_closing = False
+            self.dashboard.set_billing_card({
+                "project": project_name, "done": True,
+                "message": billing_log.describe_period(record),
+            })
+            self.dashboard.refresh_contents()
+            self.update_display()
+
+        def failed(exc):
+            self._billing_closing = False
+            if isinstance(exc, billing_close.CloseError):
+                _debug(f"billing close refused for {project_name}: {exc}")
+                self._dashboard_billing_preview(payload)
+                return
             _debug(f"billing close failed for {project_name}: {exc}")
             self.dashboard.set_billing_card({"project": project_name, "fatal": f"Nothing was recorded: {exc}"})
             self.dashboard.refresh_contents()
-            return
-        self.dashboard.set_billing_card({
-            "project": project_name, "done": True,
-            "message": billing_log.describe_period(record),
-        })
-        self.update_display()
+
+        self._run_data_job(work, done, failed, name="billing-close")
 
     def _dashboard_billing_dismiss(self, _payload=None):
+        self._billing_request = None
         if self.dashboard is not None:
             self.dashboard.set_billing_card(None)
             self.dashboard.refresh_contents()
@@ -671,10 +736,8 @@ class FreelanceTrackerApp(rumps.App):
                 plans[name] = upwork_push.plan(entries, pid, name, contract, state, now)
         return plans
 
-    def _refresh_upwork_status(self, rerender=True):
-        """Recompute the Upwork sub-lines, badge and Push to Upwork row."""
-        if self.dashboard is None:
-            return
+    def _compute_upwork_status(self):
+        """The Upwork sub-lines, badge and Push to Upwork row (worker thread)."""
         prefs = load_preferences()
         status = None
         if upwork_push.is_configured(prefs):
@@ -684,9 +747,18 @@ class FreelanceTrackerApp(rumps.App):
                 status['extension_folder'] = str(UPWORK_EXTENSION_DIR)
             except Exception as exc:
                 _debug(f"Upwork status failed: {exc}")
-        self.dashboard.set_upwork_status(status)
-        if rerender:
+        return status
+
+    def _refresh_upwork_status(self):
+        """Recompute the Upwork status in the background, then redraw."""
+        if self.dashboard is None:
+            return
+
+        def done(status):
+            self.dashboard.set_upwork_status(status)
             self.dashboard.refresh_contents()
+
+        self._run_data_job(self._compute_upwork_status, done, None, name="upwork-status")
 
     def _start_upwork_bridge(self):
         """Serve the extension on 127.0.0.1. A busy port is logged, not fatal."""
@@ -784,24 +856,40 @@ class FreelanceTrackerApp(rumps.App):
     @rumps.timer(60)
     def check_upwork_reminders(self, _):
         """Notify while Upwork time is waiting: Friday 4 PM and Sunday 6 PM
-        before the Monday 12:00 UTC lock. Reads the day cache only."""
-        try:
+        before the Monday 12:00 UTC lock. Reads the day cache, which refetches
+        today once its TTL is up, so it runs on a worker thread."""
+        if self._upwork_check_running:
+            return
+        self._upwork_check_running = True
+
+        def work():
             prefs = load_preferences()
             if not upwork_push.is_configured(prefs) or not prefs.get('upwork_reminders_enabled', True):
-                return
+                return None
             now = datetime.now().astimezone()
             state = upwork_push.load_state()
             plans = self._upwork_plans()
             due = upwork_push.reminder_due(now, state, plans)
             if not due:
-                return
+                return None
             week_iso, _slot, _minutes = due
-            rumps.notification("Upwork", "Time to add before the weekly lock",
-                               upwork_push.reminder_text(plans, week_iso))
+            return week_iso, now, upwork_push.reminder_text(plans, week_iso)
+
+        def done(reminder):
+            self._upwork_check_running = False
+            if reminder is None:
+                return
+            week_iso, now, text = reminder
+            rumps.notification("Upwork", "Time to add before the weekly lock", text)
+            state = upwork_push.load_state()
             upwork_push.mark_reminded(state, week_iso, now)
             upwork_push.save_state(state)
-        except Exception as exc:
+
+        def failed(exc):
+            self._upwork_check_running = False
             _debug(f"Upwork reminder check failed: {exc}")
+
+        self._run_data_job(work, done, failed, name="upwork-reminders")
 
     def _dashboard_settings_gusto_login(self):
         """Open the Gusto window and wait for a passkey login (worker thread)."""
@@ -994,37 +1082,19 @@ class FreelanceTrackerApp(rumps.App):
             return
         self._run_export(project_id, start_d, end_d)
 
-    def _dashboard_prepare_stripe_invoice(self, project_id, start_iso, end_iso):
-        """Resolve customer mapping or prompt the dashboard to associate one before invoicing."""
-        from datetime import date as _date
+    def _set_invoice_state(self, status, title, detail, **extra):
+        self.dashboard.set_stripe_invoice_state(
+            {'status': status, 'title': title, 'detail': detail, **extra})
+        self.dashboard.refresh_contents()
+
+    def _invoice_project(self, project_id):
+        """(project name, hourly rate) for an invoice, or RuntimeError. Worker thread."""
         from toggl_data import get_projects, get_effective_project_rate
-        from stripe_invoice import list_customers
 
-        try:
-            start_d = _date.fromisoformat(start_iso)
-            end_d = _date.fromisoformat(end_iso)
-        except ValueError as exc:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Draft invoice failed',
-                'detail': f"Invalid date range: {start_iso} to {end_iso}",
-            })
-            self.dashboard.refresh_contents()
-            _debug(f"Stripe invoice prepare failed: {exc}")
-            return
-
-        prefs = load_preferences()
-        projects = get_projects()
-        info = projects.get(str(project_id))
+        info = get_projects().get(str(project_id))
         if not info:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Draft invoice failed',
-                'detail': f"Unknown project id {project_id}",
-            })
-            self.dashboard.refresh_contents()
-            return
-
+            raise RuntimeError(f"Unknown project id {project_id}")
+        prefs = load_preferences()
         project_name = info.get('name', 'Unknown')
         rate, _ = get_effective_project_rate(
             info,
@@ -1032,89 +1102,92 @@ class FreelanceTrackerApp(rumps.App):
             prefs.get('projects', {}),
         )
         if not rate:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Draft invoice failed',
-                'detail': f"No billable rate configured for {project_name}",
-            })
-            self.dashboard.refresh_contents()
-            return
+            raise RuntimeError(f"No billable rate configured for {project_name}")
+        return project_name, rate
 
-        customer_id = prefs.get('stripe_project_customers', {}).get(project_name, '')
-        if customer_id:
-            self._dashboard_create_stripe_invoice(project_id, start_iso, end_iso, customer_id)
-            return
-
-        try:
-            customers = list_customers()
-        except Exception as exc:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Stripe customer lookup failed',
-                'detail': str(exc),
-            })
-            self.dashboard.refresh_contents()
-            return
-
-        if not customers:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Stripe customer lookup failed',
-                'detail': 'No Stripe customers were found for the configured Stripe API key.',
-            })
-            self.dashboard.refresh_contents()
-            return
-
-        self.dashboard.set_stripe_invoice_state({
-            'status': 'choose_customer',
-            'project_id': str(project_id),
-            'project_name': project_name,
-            'start_iso': start_d.isoformat(),
-            'end_iso': end_d.isoformat(),
-            'date_range_label': f"{start_d.strftime('%b %-d, %Y')} to {end_d.strftime('%b %-d, %Y')}",
-            'customers': customers,
-        })
-        self.dashboard.refresh_contents()
-
-    def _dashboard_create_stripe_invoice(self, project_id, start_iso, end_iso, customer_id=None):
-        """Create a Stripe draft invoice for a project and explicit date range."""
+    def _dashboard_prepare_stripe_invoice(self, project_id, start_iso, end_iso):
+        """Resolve customer mapping or prompt the dashboard to associate one before invoicing."""
         from datetime import date as _date
-        from toggl_data import get_projects, get_effective_project_rate
-        from stripe_invoice import create_draft_invoice_for_project_range
+        from stripe_invoice import list_customers
 
+        if self._invoice_running:
+            return
         try:
             start_d = _date.fromisoformat(start_iso)
             end_d = _date.fromisoformat(end_iso)
         except ValueError as exc:
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Draft invoice failed',
-                'detail': f"Invalid date range: {start_iso} to {end_iso}",
-            })
-            self.dashboard.refresh_contents()
+            self._set_invoice_state('error', 'Draft invoice failed',
+                                    f"Invalid date range: {start_iso} to {end_iso}")
+            _debug(f"Stripe invoice prepare failed: {exc}")
+            return
+
+        self._invoice_running = True
+        self._set_invoice_state('working', 'Preparing invoice…', 'Looking up the project and customer')
+
+        def work():
+            project_name, _rate = self._invoice_project(project_id)
+            customer_id = load_preferences().get('stripe_project_customers', {}).get(project_name, '')
+            if customer_id:
+                return project_name, customer_id, None, None
+            try:
+                customers = list_customers()
+            except Exception as exc:
+                return project_name, '', None, str(exc)
+            if not customers:
+                return project_name, '', None, 'No Stripe customers were found for the configured Stripe API key.'
+            return project_name, '', customers, None
+
+        def done(result):
+            self._invoice_running = False
+            project_name, customer_id, customers, lookup_error = result
+            if customer_id:
+                self._dashboard_create_stripe_invoice(project_id, start_iso, end_iso, customer_id)
+            elif lookup_error:
+                self._set_invoice_state('error', 'Stripe customer lookup failed', lookup_error)
+            else:
+                self._set_invoice_state(
+                    'choose_customer', '', '',
+                    project_id=str(project_id),
+                    project_name=project_name,
+                    start_iso=start_d.isoformat(),
+                    end_iso=end_d.isoformat(),
+                    date_range_label=f"{start_d.strftime('%b %-d, %Y')} to {end_d.strftime('%b %-d, %Y')}",
+                    customers=customers,
+                )
+
+        def failed(exc):
+            self._invoice_running = False
+            _debug(f"Stripe invoice prepare failed: {exc}")
+            self._set_invoice_state('error', 'Draft invoice failed', str(exc))
+
+        self._run_data_job(work, done, failed, name="stripe-prepare")
+
+    def _dashboard_create_stripe_invoice(self, project_id, start_iso, end_iso, customer_id=None):
+        """Create a Stripe draft invoice for a project and explicit date range."""
+        from datetime import date as _date
+        from stripe_invoice import create_draft_invoice_for_project_range
+
+        if self._invoice_running:
+            return  # a second click must not create a second draft
+        try:
+            start_d = _date.fromisoformat(start_iso)
+            end_d = _date.fromisoformat(end_iso)
+        except ValueError as exc:
+            self._set_invoice_state('error', 'Draft invoice failed',
+                                    f"Invalid date range: {start_iso} to {end_iso}")
             _debug(f"Stripe invoice failed: {exc}")
             return
 
-        try:
-            projects = get_projects()
-            info = projects.get(str(project_id))
-            if not info:
-                raise RuntimeError(f"Unknown project id {project_id}")
+        self._invoice_running = True
+        self._set_invoice_state('working', 'Creating draft invoice…',
+                                f"{start_d.strftime('%b %-d')} to {end_d.strftime('%b %-d, %Y')}")
 
-            prefs = load_preferences()
-            project_name = info.get('name', 'Unknown')
-            rate, _ = get_effective_project_rate(
-                info,
-                prefs.get('retainer_hourly_rates', {}),
-                prefs.get('projects', {}),
-            )
-            if not rate:
-                raise RuntimeError(f"No billable rate configured for {project_name}")
-
-            chosen_customer_id = customer_id or prefs.get('stripe_project_customers', {}).get(project_name, '')
+        def work():
+            project_name, rate = self._invoice_project(project_id)
+            chosen_customer_id = customer_id or load_preferences().get(
+                'stripe_project_customers', {}).get(project_name, '')
             if not chosen_customer_id:
                 raise RuntimeError(f"No Stripe customer configured for {project_name}")
-
             created = create_draft_invoice_for_project_range(
                 project_id=project_id,
                 project_name=project_name,
@@ -1124,25 +1197,25 @@ class FreelanceTrackerApp(rumps.App):
                 end_d=end_d,
             )
             self._save_stripe_customer_mapping(project_name, chosen_customer_id)
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'success',
-                'title': 'Draft invoice created',
-                'detail': (
-                    f"{project_name} · {created['date_range_label']} · "
-                    f"{created['total_hours']:.2f}h · ${created['amount_usd']:.2f}"
-                ),
-                'summary': created['summary'],
-                'dashboard_url': created['dashboard_url'],
-            })
-            self.dashboard.refresh_contents()
-        except Exception as exc:
+            return project_name, created
+
+        def done(result):
+            self._invoice_running = False
+            project_name, created = result
+            self._set_invoice_state(
+                'success', 'Draft invoice created',
+                f"{project_name} · {created['date_range_label']} · "
+                f"{created['total_hours']:.2f}h · ${created['amount_usd']:.2f}",
+                summary=created['summary'],
+                dashboard_url=created['dashboard_url'],
+            )
+
+        def failed(exc):
+            self._invoice_running = False
             _debug(f"Stripe invoice failed: {exc}")
-            self.dashboard.set_stripe_invoice_state({
-                'status': 'error',
-                'title': 'Draft invoice failed',
-                'detail': str(exc),
-            })
-            self.dashboard.refresh_contents()
+            self._set_invoice_state('error', 'Draft invoice failed', str(exc))
+
+        self._run_data_job(work, done, failed, name="stripe-create")
 
     def _dashboard_open_stripe_invoice(self):
         """Open the dashboard URL from the current Stripe invoice success state."""
@@ -1204,9 +1277,7 @@ class FreelanceTrackerApp(rumps.App):
             prefs['upwork_contracts'] = upwork_contracts
             save_preferences(prefs)
 
-            if self.dashboard is not None:
-                self.dashboard.set_exportable_projects(self._build_dashboard_projects())
-                self.dashboard.refresh_contents()
+            self.update_display()  # the project list picks up the new contract
 
             self._dashboard_open_upwork_diary(project_id, entry_date_iso)
         except Exception as exc:
@@ -1311,12 +1382,10 @@ class FreelanceTrackerApp(rumps.App):
         if self.dashboard is not None:
             self.dashboard.hide()
 
-        try:
+        def work():
             info = get_projects().get(str(project_id))
             if not info:
-                rumps.alert("Export failed", f"Unknown project id {project_id}")
-                return
-
+                raise RuntimeError(f"Unknown project id {project_id}")
             prefs = load_preferences()
             rate, _ = get_effective_project_rate(
                 info,
@@ -1324,23 +1393,25 @@ class FreelanceTrackerApp(rumps.App):
                 prefs.get('projects', {}),
             )
             if not rate:
-                rumps.alert("Export failed", f"No billable rate for {info.get('name')}")
-                return
-
+                raise RuntimeError(f"No billable rate for {info.get('name')}")
             project_name = info.get('name', 'Unknown')
-            path = hours_csv_export.export_project_range(
+            return project_name, hours_csv_export.export_project_range(
                 project_id, project_name, rate, start_d, end_d
             )
+
+        def done(result):
+            project_name, path = result
             subprocess.run(["open", "-R", str(path)], check=False)
             try:
                 rumps.notification("Exported hours CSV", project_name, str(path))
             except Exception:
                 pass
-        except Exception as exc:
+
+        def failed(exc):
             _debug(f"Export failed: {exc}")
-            import traceback
-            _debug(traceback.format_exc())
             rumps.alert("Export failed", str(exc))
+
+        self._run_data_job(work, done, failed, name="export-csv")
 
     def calculate_api_calls(self, force_refresh=False):
         from preferences import CACHE_DIR, load_preferences
@@ -1379,35 +1450,42 @@ class FreelanceTrackerApp(rumps.App):
         """Load everything the title and dashboard show. Safe off the main thread:
         it touches the data layer only, never AppKit."""
         next_refresh_calls = self.calculate_api_calls(force_refresh=True)
-        return (
-            get_daily_earnings(),
-            get_weekly_earnings(),
-            get_monthly_earnings(),
-            next_refresh_calls,
-        )
+        daily, weekly, monthly = get_daily_earnings(), get_weekly_earnings(), get_monthly_earnings()
+        extras = {}
+        if self._dashboard_enabled and self.dashboard is not None:
+            from pacing import warm_workday_calendar
+            warm_workday_calendar(load_preferences())
+            extras = {
+                "projects": self._build_dashboard_projects(),
+                "upwork_status": self._compute_upwork_status(),
+            }
+        return daily, weekly, monthly, next_refresh_calls, extras
 
     def update_display(self):
-        """Update the menu bar title and dashboard data."""
+        """Something changed: reload the title and dashboard in the background.
+
+        During a running refresh this waits and runs once it lands, since that
+        refresh may have read the data before the change.
+        """
         if self._refresh_in_flight:
-            # A background refresh is loading the same data right now; running
-            # the data layer twice at once could race on the cache files.
             self._display_dirty = True
             return
-        try:
-            data = self._compute_display_data()
-        except Exception as e:
-            self._show_display_error(e)
-            return
-        self._apply_display_data(data)
+        self.update_display_async()
 
-    def update_display_async(self, force=False):
+    def update_display_async(self, force=False, prepare=None):
         """Load display data on a worker thread, then render on the main thread.
 
         `force` first invalidates the visible entry days and marks the days-off
-        calendar stale (the manual Refresh). A second request while one is
-        running is dropped: the running one already covers it.
+        calendar stale (the manual Refresh). `prepare` is other work to do
+        first on the worker (refresh projects, clear caches). A plain second
+        request while one is running is dropped: the running one covers it; a
+        `force` re-reads after it, and a `prepare` runs after it.
         """
         if self._refresh_in_flight:
+            if prepare is not None:
+                self._queued_prepare = prepare
+            if force or prepare is not None:
+                self._display_dirty = True
             return
         self._refresh_in_flight = True
         self._display_dirty = False
@@ -1419,6 +1497,8 @@ class FreelanceTrackerApp(rumps.App):
                 force_refresh_entries()
                 from calendar_days_off import mark_calendar_stale
                 mark_calendar_stale()
+            if prepare is not None:
+                prepare()
             return self._compute_display_data()
 
         def finish(succeeded):
@@ -1430,19 +1510,23 @@ class FreelanceTrackerApp(rumps.App):
             # Only a refresh the user asked for says "Refreshed!".
             finish(succeeded=force)
             self._apply_display_data(data)
-            if self._display_dirty:
-                self._display_dirty = False
-                self.update_display()
+            replay()
 
         def failed(exc):
             finish(succeeded=False)
             self._show_display_error(exc)
+            replay()
 
-        run_in_background(work, done, failed, name="dashboard-refresh")
+        def replay():
+            if self._display_dirty:
+                queued, self._queued_prepare = self._queued_prepare, None
+                self.update_display_async(prepare=queued)
+
+        self._run_data_job(work, done, failed, name="dashboard-refresh")
 
     def _apply_display_data(self, data):
         """Render loaded data into the title and dashboard (main thread only)."""
-        daily, weekly, monthly, next_refresh_calls = data
+        daily, weekly, monthly, next_refresh_calls, extras = data
         try:
             self.last_update = datetime.now()
             self.title = f"💰 ${daily['total']:.0f}"
@@ -1451,9 +1535,9 @@ class FreelanceTrackerApp(rumps.App):
                 self.dashboard.set_last_updated(self.last_update)
                 self.dashboard.set_rate_limited(is_rate_limited())
                 self.dashboard.set_error_message(None)
-                self.dashboard.set_exportable_projects(self._build_dashboard_projects())
+                self.dashboard.set_exportable_projects(extras["projects"])
                 self._refresh_gusto_status(rerender=False)
-                self._refresh_upwork_status(rerender=False)
+                self.dashboard.set_upwork_status(extras["upwork_status"])
                 self.dashboard.update_data(daily, weekly, monthly)
             else:
                 self._update_fallback_menu(daily, weekly, monthly, next_refresh_calls)
@@ -1743,19 +1827,20 @@ class FreelanceTrackerApp(rumps.App):
             _debug(f"Gusto schedule check failed: {exc}")
 
     def refresh(self, _):
-        force_refresh_entries()
-        self.update_display()
+        self.update_display_async(force=True)
 
     def refresh_projects(self, _):
         from toggl_data import get_projects
         cache_file = Path.home() / "Library" / "Caches" / "TogglMenuBar" / "projects.json"
-        if cache_file.exists():
-            cache_file.unlink()
-        try:
-            get_projects()
-        except Exception:
-            pass
-        self.update_display()
+
+        def prepare():
+            cache_file.unlink(missing_ok=True)
+            try:
+                get_projects()
+            except Exception:
+                pass
+
+        self.update_display_async(prepare=prepare)
 
     def edit_preferences(self, _):
         self.prefs_controller.show_window()
@@ -1780,4 +1865,5 @@ class FreelanceTrackerApp(rumps.App):
 
 
 if __name__ == "__main__":
+    net_guard.forbid_on_main_thread(log=_debug)
     FreelanceTrackerApp().run()

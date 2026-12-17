@@ -90,7 +90,9 @@ def test_sync_update_during_refresh_waits_and_replays(monkeypatch):
     app.update_display()  # e.g. an MCP write landed mid-refresh
     assert app.computed == 0
     bg.finish()
-    assert app.computed == 2  # the refresh, then the replay
+    assert len(bg.calls) == 2  # the refresh, then the replay, also in the background
+    bg.finish()
+    assert app.computed == 2
     assert len(app.applied) == 2
     assert not app._display_dirty
 
@@ -159,3 +161,118 @@ def test_auto_refresh_does_not_say_refreshed(monkeypatch):
     app.update_display_async()  # the 30-minute timer, not a click
     bg.finish()
     assert app.dashboard.succeeded == [False]
+
+
+def test_update_display_never_computes_inline(monkeypatch):
+    app, bg = _make_app(monkeypatch)
+    app.update_display()
+    assert app.computed == 0 and len(bg.calls) == 1
+
+
+def test_clear_caches_during_a_refresh_runs_after_it(monkeypatch):
+    app, bg = _make_app(monkeypatch)
+    cleared = []
+    app.update_display_async()
+    app.update_display_async(prepare=lambda: cleared.append(1))
+    bg.finish()
+    assert cleared == [] and len(bg.calls) == 2
+    bg.finish()
+    assert cleared == [1]
+    assert len(bg.calls) == 2
+
+
+def test_opening_on_old_data_reloads_in_the_background(monkeypatch):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    app, bg = _make_app(monkeypatch)
+    app.dashboard.popover = SimpleNamespace(isShown=lambda: True)
+    app.last_update = datetime.now()
+    app._reload_if_stale()
+    assert bg.calls == []
+    app.last_update = datetime.now() - timedelta(hours=2)
+    app._reload_if_stale()
+    assert len(bg.calls) == 1
+
+
+def test_second_invoice_click_does_not_create_a_second_draft(monkeypatch):
+    import stripe_invoice
+
+    app, bg = _make_app(monkeypatch)
+    states = []
+    app._set_invoice_state = lambda status, title, detail, **kw: states.append(status)
+    app._invoice_project = lambda pid: ("Acme", 100)
+    app._save_stripe_customer_mapping = lambda *a: None
+    made = []
+
+    def create(**kw):
+        made.append(kw)
+        return {"date_range_label": "x", "total_hours": 1, "amount_usd": 100,
+                "summary": "", "dashboard_url": "u"}
+
+    monkeypatch.setattr(stripe_invoice, "create_draft_invoice_for_project_range", create)
+    app._dashboard_create_stripe_invoice("1", "2026-04-01", "2026-04-30", "cus_1")
+    app._dashboard_create_stripe_invoice("1", "2026-04-01", "2026-04-30", "cus_1")
+    assert states == ["working"] and len(bg.calls) == 1
+    bg.finish()
+    assert len(made) == 1 and states == ["working", "success"]
+
+
+def test_second_mark_billed_click_is_ignored(monkeypatch):
+    app, bg = _make_app(monkeypatch)
+    app._dashboard_billing_confirm({"project": "Acme"})
+    app._dashboard_billing_confirm({"project": "Acme"})
+    assert len(bg.calls) == 1
+
+
+def test_network_handlers_hand_off_to_a_worker(monkeypatch):
+    """Each of these reaches Toggl, Stripe or OpenAI, so none may do it inline."""
+    import settings_handler
+    import stripe_invoice
+
+    app, bg = _make_app(monkeypatch)
+    inline = []
+    monkeypatch.setattr(settings_handler, "apply_settings_save",
+                        lambda payload: inline.append("save") or {"ok": True, "errors": []})
+    monkeypatch.setattr(stripe_invoice, "list_customers",
+                        lambda **kw: inline.append("stripe") or [{"id": "cus_1"}])
+    app._billing_card = lambda *a, **k: inline.append("billing") or {"project": "Acme"}
+    app._compute_upwork_status = lambda: inline.append("upwork") or {"x": 1}
+    replies = []
+    app.dashboard._view = "settings"
+    app.dashboard.settings_ack = replies.append
+    app.dashboard.set_billing_card = replies.append
+    app.dashboard.set_upwork_status = replies.append
+    app.dashboard.refresh_contents = lambda: None
+
+    app._dashboard_settings_save({})
+    app._dashboard_settings_refresh_stripe({"api_key": "x"})
+    app._dashboard_billing_preview({"project": "Acme"})
+    app._refresh_upwork_status()
+    assert inline == [] and replies == []
+    for i in range(4):
+        bg.finish(i)
+    assert inline == ["save", "stripe", "billing", "upwork"]
+    assert replies[0]["ok"] and replies[1]["customers"] == [{"id": "cus_1", "display_name": "cus_1"}]
+    assert replies[2:] == [{"project": "Acme"}, {"x": 1}]
+
+
+def test_dismissed_billing_card_does_not_pop_back(monkeypatch):
+    app, bg = _make_app(monkeypatch)
+    app._billing_card = lambda *a, **k: {"project": "Acme"}
+    cards = []
+    app.dashboard.set_billing_card = cards.append
+    app.dashboard.refresh_contents = lambda: None
+    app._dashboard_billing_preview({"project": "Acme"})
+    app._dashboard_billing_dismiss()
+    bg.finish()
+    assert cards == [None]
+
+
+def test_invoice_working_state_renders():
+    DashboardPanelController._instance = None
+    controller = DashboardPanelController()
+    controller.set_stripe_invoice_state(
+        {"status": "working", "title": "Creating draft invoice…", "detail": "Apr"})
+    html = controller._generate_html(*controller._placeholder_data())
+    assert "Creating draft invoice…" in html

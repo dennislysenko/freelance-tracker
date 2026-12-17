@@ -883,15 +883,33 @@ class PreferencesWindowController:
         return field
 
     def _load_stripe_customers(self, api_key=None):
-        """Fetch Stripe customers for both settings and invoice flows."""
+        """Fetch Stripe customers on a worker thread, then fill the popups.
+
+        Until they arrive a saved customer shows by its id, so saving early
+        keeps the mapping.
+        """
+        from background_work import run_in_background
         from stripe_invoice import list_customers
 
         key = api_key if api_key is not None else self.current_integrations.get('STRIPE_API_KEY', '')
-        try:
-            self._stripe_customers = list_customers(api_key=key)
-        except Exception:
-            self._stripe_customers = []
-        return self._stripe_customers
+
+        def done(customers):
+            self._stripe_customers = customers
+            self._populate_stripe_customer_popups(self._selected_stripe_customer_ids())
+
+        run_in_background(lambda: list_customers(api_key=key), done,
+                          lambda _exc: done([]), name="stripe-customers")
+
+    def _selected_stripe_customer_ids(self):
+        """{row: customer id} currently picked in the Stripe customer popups."""
+        selected_ids = {}
+        for i in range(self.STRIPE_PROJECT_ROWS):
+            popup = self.widgets.get(f'stripe_customer_{i}')
+            if popup is None:
+                continue
+            item = popup.selectedItem()
+            selected_ids[i] = str(item.representedObject() or "") if item else ""
+        return selected_ids
 
     def _stripe_customer_popup_title(self, customer):
         """Compact customer picker label with id suffix for disambiguation."""
@@ -1340,15 +1358,7 @@ class PreferencesWindowController:
     def handleRefreshStripeCustomers_(self, sender):
         """Reload customer options from Stripe using the currently entered API key."""
         api_key = self.widgets['stripe_api_key'].stringValue().strip()
-        selected_ids = {}
-        for i in range(self.STRIPE_PROJECT_ROWS):
-            popup = self.widgets.get(f'stripe_customer_{i}')
-            if popup is None:
-                continue
-            item = popup.selectedItem()
-            selected_ids[i] = str(item.representedObject() or "") if item else ""
         self._load_stripe_customers(api_key)
-        self._populate_stripe_customer_popups(selected_ids)
 
     def handleCancel_(self, sender):
         """Cancel button clicked."""

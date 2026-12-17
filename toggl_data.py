@@ -5,6 +5,7 @@ import json
 import shutil
 import requests
 import calendar
+import net_guard
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from pathlib import Path
@@ -24,6 +25,11 @@ _rate_limited = False
 # shared cache without spending the menu bar app's API budget. Stale shards
 # are served as-is; only a shard that does not exist at all is an error.
 CACHE_ONLY = os.getenv("FREELANCE_TRACKER_CACHE_ONLY") == "1"
+
+
+def _cache_only():
+    """Cache-only for the whole process, or on the app's main thread (net_guard)."""
+    return CACHE_ONLY or not net_guard.network_allowed()
 
 
 class CacheMissError(RuntimeError):
@@ -270,7 +276,7 @@ def get_entries_for_range(start_date, end_date, force_refresh=False):
     if end_local < start_local:
         start_local, end_local = end_local, start_local
 
-    if CACHE_ONLY:
+    if _cache_only():
         absent = [
             day for day in _list_days_in_range(start_local, end_local)
             if not _entry_cache_file_for_day(day).exists()
@@ -306,7 +312,7 @@ def fetch_entries_fresh(start_date, end_date):
     shards. Costs 1 call.
     """
     global _rate_limited
-    if CACHE_ONLY:
+    if _cache_only():
         raise TogglFetchError("Toggl is in cache-only mode in this process.")
     start_local = start_date.astimezone()
     end_local = end_date.astimezone()
@@ -401,11 +407,11 @@ def get_projects():
     # Check if cache exists and is still valid
     if cache_file.exists():
         cache_age = datetime.now().timestamp() - cache_file.stat().st_mtime
-        if cache_age < cache_ttl or CACHE_ONLY:
+        if cache_age < cache_ttl or _cache_only():
             log_api_request("/me/projects", "GET", cached=True)
             with open(cache_file, 'r') as f:
                 return json.load(f)
-    if CACHE_ONLY:
+    if _cache_only():
         raise CacheMissError(what="projects")
 
     # Fetch fresh data
@@ -754,9 +760,9 @@ def get_workspace_billable_support():
         except Exception:
             ttl = 86400
         age = datetime.now().timestamp() - cache_file.stat().st_mtime
-        if age < ttl or CACHE_ONLY or is_currently_rate_limited():
+        if age < ttl or _cache_only() or is_currently_rate_limited():
             return cached
-    if CACHE_ONLY:
+    if _cache_only():
         return {}
     try:
         support = _fetch_workspace_billable_support()

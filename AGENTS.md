@@ -75,6 +75,14 @@ Current API usage per operation:
 - Today's entries: 30 minutes (`cache_ttl_today`)
 - Historical entries: Permanent (immutable)
 
+## CRITICAL: No Network on the Main Thread
+
+The main thread draws the menu bar and the popover; one slow request there freezes the app. `net_guard.forbid_on_main_thread()` (on in `menubar_app.py`) enforces it: main-thread reads serve the cache whatever its age, and any `requests` call there is refused and logged as `BLOCKED` in `/tmp/freelance_dashboard_debug.log`.
+
+- Anything that may fetch (Toggl, the calendar feed, Stripe, OpenAI) runs in `FreelanceTrackerApp._run_data_job` / `background_work.run_in_background`; only the `done` callback touches AppKit or the dashboard.
+- Drawing (`_generate_html`) reads data the last background refresh prepared. New data a bar needs is loaded in `_compute_display_data`, on the worker.
+- An action that writes something (invoice, closing a period) needs a "running" flag, since the UI no longer blocks a second click.
+
 ## CRITICAL: Preferences UX & Delivery
 
 When introducing or changing any user-facing preference:
