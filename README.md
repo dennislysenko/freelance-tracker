@@ -261,7 +261,8 @@ last push ("Gusto: 14.5h of 30h pushed for Nov · as of Mon Nov 16, 9:00 AM").
 
 If the project has a **Last billed** date, the cap covers the billing cycle
 instead of each calendar month: everything since the day after your last bill
-counts against one cap, the same window the dashboard paces.
+counts against one cap, the same window the dashboard paces. Hours the app
+moved onto a later day for a bill you already sent don't count again.
 
 **Put closed-month hours on unworked days** (Settings → Integrations → Gusto,
 off by default) is for when a month is already closed in Gusto but you still
